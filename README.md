@@ -14,6 +14,16 @@ Ultra-light, native Windows auto-clicker with zero idle CPU usage and a click-th
 
 <!-- SCREENSHOTS:START -->
 ![Preview](assets/preview.png)
+
+<br/>
+
+<table>
+  <tr>
+    <td align="center"><sub><b>Clicker</b></sub><br/><img src="assets/preview-clicker.png" width="240" alt="Clicker Tab"/></td>
+    <td align="center"><sub><b>Overlay</b></sub><br/><img src="assets/preview-overlay.png" width="240" alt="Overlay Tab"/></td>
+    <td align="center"><sub><b>Appearance</b></sub><br/><img src="assets/preview-appearance.png" width="240" alt="Appearance Tab"/></td>
+  </tr>
+</table>
 <!-- SCREENSHOTS:END -->
 
 </div>
