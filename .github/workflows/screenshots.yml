@@ -57,12 +57,25 @@ jobs:
           MESA_GL_VERSION_OVERRIDE: "3.3"
           GALLIUM_DRIVER: "llvmpipe"
         run: |
-          $exe = Join-Path (Join-Path $env:RUNNER_TEMP "mesa-run") "mesclicker.exe"
+          $runDir = Join-Path $env:RUNNER_TEMP "mesa-run"
+          $exe = Join-Path $runDir "mesclicker.exe"
           $outDir = Join-Path $PWD "assets"
+          $stdoutLog = Join-Path $runDir "stdout.log"
+          $stderrLog = Join-Path $runDir "stderr.log"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-          & $exe --screenshot $outDir
-          if ($LASTEXITCODE -ne 0) {
-            throw "mesclicker.exe --screenshot exited with code $LASTEXITCODE"
+
+          $proc = Start-Process -FilePath $exe `
+            -ArgumentList @("--screenshot", "`"$outDir`"") `
+            -WorkingDirectory $runDir `
+            -RedirectStandardOutput $stdoutLog `
+            -RedirectStandardError $stderrLog `
+            -Wait -PassThru
+
+          if (Test-Path $stdoutLog) { Get-Content $stdoutLog }
+          if (Test-Path $stderrLog) { Get-Content $stderrLog }
+
+          if ($proc.ExitCode -ne 0) {
+            throw "mesclicker.exe --screenshot exited with code $($proc.ExitCode)"
           }
 
       - name: Verify generated PNG sizes
