@@ -1,0 +1,128 @@
+name: Update Screenshots
+
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: write
+
+jobs:
+  screenshots:
+    name: Capture UI Screenshots
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Download Mesa llvmpipe OpenGL driver into temp directory
+        shell: pwsh
+        run: |
+          $tempDir = Join-Path $env:RUNNER_TEMP "mesa-run"
+          New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
+
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/pal1000/mesa-dist-win/releases/latest" -Headers @{ "User-Agent" = "mesclicker-ci" }
+          $asset = $release.assets | Where-Object { $_.name -match '^mesa32-.*-release-msvc\.7z$' } | Select-Object -First 1
+          if (-not $asset) {
+            throw "Could not find mesa32 release-msvc archive in pal1000/mesa-dist-win"
+          }
+
+          $archivePath = Join-Path $tempDir $asset.name
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archivePath
+
+          & 7z e $archivePath "x64/opengl32.dll" "-o$tempDir" -y | Out-Null
+          if (-not (Test-Path (Join-Path $tempDir "opengl32.dll"))) {
+            throw "opengl32.dll was not extracted from Mesa archive"
+          }
+
+          Copy-Item "target\x86_64-pc-windows-msvc\release\mesclicker.exe" (Join-Path $tempDir "mesclicker.exe") -Force
+
+      - name: Capture screenshots via software OpenGL
+        shell: pwsh
+        env:
+          MESA_GL_VERSION_OVERRIDE: "3.3"
+          GALLIUM_DRIVER: "llvmpipe"
+        run: |
+          $exe = Join-Path (Join-Path $env:RUNNER_TEMP "mesa-run") "mesclicker.exe"
+          $outDir = Join-Path $PWD "assets"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          & $exe --screenshot $outDir
+          if ($LASTEXITCODE -ne 0) {
+            throw "mesclicker.exe --screenshot exited with code $LASTEXITCODE"
+          }
+
+      - name: Verify generated PNG sizes
+        shell: pwsh
+        run: |
+          $required = @(
+            "assets/preview.png",
+            "assets/preview-clicker.png",
+            "assets/preview-overlay.png",
+            "assets/preview-appearance.png"
+          )
+          foreach ($file in $required) {
+            if (-not (Test-Path $file)) {
+              throw "Missing screenshot file: $file"
+            }
+            $size = (Get-Item $file).Length
+            Write-Host "$file : $size bytes"
+            if ($size -le 1024) {
+              throw "Screenshot $file is too small ($size bytes)"
+            }
+          }
+
+      - name: Update README screenshots block
+        shell: pwsh
+        run: |
+          $readme = Get-Content -Raw -Path "README.md"
+          $block = @"
+          <!-- SCREENSHOTS:START -->
+          ![Preview](assets/preview.png)
+
+          <br/>
+
+          <table>
+            <tr>
+              <td align="center"><sub><b>Clicker</b></sub><br/><img src="assets/preview-clicker.png" width="240" alt="Clicker Tab"/></td>
+              <td align="center"><sub><b>Overlay</b></sub><br/><img src="assets/preview-overlay.png" width="240" alt="Overlay Tab"/></td>
+              <td align="center"><sub><b>Appearance</b></sub><br/><img src="assets/preview-appearance.png" width="240" alt="Appearance Tab"/></td>
+            </tr>
+          </table>
+          <!-- SCREENSHOTS:END -->
+          "@.Trim()
+
+          $pattern = '(?s)<!-- SCREENSHOTS:START -->.*?<!-- SCREENSHOTS:END -->'
+          if ($readme -match $pattern) {
+            $updated = [regex]::Replace($readme, $pattern, $block)
+            Set-Content -Path "README.md" -Value $updated -NoNewline
+          } else {
+            Write-Host "README.md does not contain SCREENSHOTS markers; skipping update."
+          }
+
+      - name: Commit and push updated screenshots
+        shell: pwsh
+        run: |
+          $changes = git status --porcelain assets README.md
+          if ([string]::IsNullOrWhiteSpace($changes)) {
+            Write-Host "No changes in assets/ or README.md."
+            exit 0
+          }
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add assets/preview.png assets/preview-clicker.png assets/preview-overlay.png assets/preview-appearance.png README.md
+          git commit -m "chore(docs): update UI screenshots [skip ci]"
+          git push origin HEAD:main

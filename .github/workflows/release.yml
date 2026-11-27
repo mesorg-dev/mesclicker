@@ -1,0 +1,93 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  screenshots:
+    name: Refresh Screenshots
+    uses: ./.github/workflows/screenshots.yml
+
+  build-release:
+    name: Build & Publish Release
+    needs: screenshots
+    runs-on: windows-latest
+
+    steps:
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $tag = "${{ inputs.tag }}".Trim()
+          } else {
+            $tag = "${{ github.ref_name }}".Trim()
+          }
+          if ($tag -notmatch '^v\d+\.\d+\.\d+([-.+].+)?$') {
+            throw "Invalid release tag '$tag'. Expected format like v1.0.0"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && 'main' || github.ref }}
+          fetch-depth: 0
+
+      - name: Create and push tag for manual release
+        if: github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          $existing = git tag -l $tag
+          if ([string]::IsNullOrWhiteSpace($existing)) {
+            git tag $tag
+            git push origin $tag
+          }
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Build clean release binary
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Compute SHA256 checksum
+        shell: pwsh
+        run: |
+          $exe = "target\x86_64-pc-windows-msvc\release\mesclicker.exe"
+          $hash = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  mesclicker.exe" | Out-File -FilePath "mesclicker-SHA256.txt" -Encoding ascii
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          body: |
+            ![Preview](https://raw.githubusercontent.com/${{ github.repository }}/main/assets/preview.png)
+
+            Verify binary integrity with `mesclicker-SHA256.txt` (`certutil -hashfile mesclicker.exe SHA256`).
+          files: |
+            target/x86_64-pc-windows-msvc/release/mesclicker.exe
+            mesclicker-SHA256.txt
