@@ -728,70 +728,107 @@ impl MesClickerApp {
         card_frame(card_bg).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(t.target_cps).size(12.0).color(TEXT_PRIMARY));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!("{:.1}", cfg.cps))
-                            .size(12.0)
-                            .color(accent),
-                    );
-                });
-            });
-            changed |= ui
-                .add(
-                    egui::Slider::new(&mut cfg.cps, 1.0..=100.0)
-                        .show_value(false)
-                        .step_by(0.5),
-                )
-                .changed();
+                ui.add_space(6.0);
+                changed |= toggle_pill(ui, &mut cfg.turbo_enabled, t.turbo, accent)
+                    .on_hover_text(t.turbo_hover)
+                    .changed();
 
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                changed |= toggle_pill(ui, &mut cfg.jitter_enabled, t.jitter, accent).changed();
-                ui.add_enabled_ui(cfg.jitter_enabled, |ui| {
-                    ui.label(RichText::new(t.min_label).size(11.5).color(TEXT_SECONDARY));
-                    changed |= ui
-                        .add(
-                            egui::DragValue::new(&mut cfg.jitter_min_cps)
-                                .range(1.0..=100.0)
-                                .speed(0.2)
-                                .suffix(t.cps_suffix),
-                        )
-                        .changed();
-                    ui.label(RichText::new(t.max_label).size(11.5).color(TEXT_SECONDARY));
-                    changed |= ui
-                        .add(
-                            egui::DragValue::new(&mut cfg.jitter_max_cps)
-                                .range(1.0..=100.0)
-                                .speed(0.2)
-                                .suffix(t.cps_suffix),
-                        )
-                        .changed();
-                });
-            });
-
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(t.duty_cycle).size(11.5).color(TEXT_SECONDARY));
-                let mut min_pct = (cfg.duty_min * 100.0).round();
-                let mut max_pct = (cfg.duty_max * 100.0).round();
-                let min_resp = ui.add(
-                    egui::DragValue::new(&mut min_pct)
-                        .range(1.0..=95.0)
-                        .speed(0.5)
-                        .suffix("%"),
-                );
-                ui.label(RichText::new("–").size(11.5).color(TEXT_MUTED));
-                let max_resp = ui.add(
-                    egui::DragValue::new(&mut max_pct)
-                        .range(1.0..=95.0)
-                        .speed(0.5)
-                        .suffix("%"),
-                );
-                if min_resp.changed() || max_resp.changed() {
-                    cfg.duty_min = (min_pct / 100.0).clamp(0.01, 0.95);
-                    cfg.duty_max = (max_pct / 100.0).clamp(0.01, 0.95);
-                    changed = true;
+                if cfg.turbo_enabled {
+                    ui.add_space(4.0);
+                    changed |= toggle_pill(
+                        ui,
+                        &mut cfg.turbo_uncapped,
+                        t.turbo_uncapped,
+                        accent,
+                    )
+                    .on_hover_text(t.turbo_uncapped_hover)
+                    .changed();
                 }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let rate_label = if cfg.turbo_enabled && cfg.turbo_uncapped {
+                        "MAX".to_owned()
+                    } else if cfg.turbo_enabled {
+                        format!("{:.0}", cfg.turbo_cps)
+                    } else {
+                        format!("{:.1}", cfg.cps)
+                    };
+                    ui.label(RichText::new(rate_label).size(12.0).color(accent));
+                });
+            });
+
+            if cfg.turbo_enabled {
+                ui.add_enabled_ui(!cfg.turbo_uncapped, |ui| {
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut cfg.turbo_cps, 100.0..=5000.0)
+                                .show_value(false)
+                                .step_by(50.0),
+                        )
+                        .changed();
+                });
+            } else {
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut cfg.cps, 1.0..=100.0)
+                            .show_value(false)
+                            .step_by(0.5),
+                    )
+                    .changed();
+            }
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(!cfg.turbo_enabled, |ui| {
+                    changed |= toggle_pill(ui, &mut cfg.jitter_enabled, t.jitter, accent).changed();
+                    ui.add_enabled_ui(cfg.jitter_enabled && !cfg.turbo_enabled, |ui| {
+                        ui.label(RichText::new(t.min_label).size(11.5).color(TEXT_SECONDARY));
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut cfg.jitter_min_cps)
+                                    .range(1.0..=100.0)
+                                    .speed(0.2)
+                                    .suffix(t.cps_suffix),
+                            )
+                            .changed();
+                        ui.label(RichText::new(t.max_label).size(11.5).color(TEXT_SECONDARY));
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut cfg.jitter_max_cps)
+                                    .range(1.0..=100.0)
+                                    .speed(0.2)
+                                    .suffix(t.cps_suffix),
+                            )
+                            .changed();
+                    });
+                });
+            });
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(!cfg.turbo_enabled, |ui| {
+                    ui.label(RichText::new(t.duty_cycle).size(11.5).color(TEXT_SECONDARY));
+                    let mut min_pct = (cfg.duty_min * 100.0).round();
+                    let mut max_pct = (cfg.duty_max * 100.0).round();
+                    let min_resp = ui.add(
+                        egui::DragValue::new(&mut min_pct)
+                            .range(1.0..=95.0)
+                            .speed(0.5)
+                            .suffix("%"),
+                    );
+                    ui.label(RichText::new("–").size(11.5).color(TEXT_MUTED));
+                    let max_resp = ui.add(
+                        egui::DragValue::new(&mut max_pct)
+                            .range(1.0..=95.0)
+                            .speed(0.5)
+                            .suffix("%"),
+                    );
+                    if min_resp.changed() || max_resp.changed() {
+                        cfg.duty_min = (min_pct / 100.0).clamp(0.01, 0.95);
+                        cfg.duty_max = (max_pct / 100.0).clamp(0.01, 0.95);
+                        changed = true;
+                    }
+                });
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     changed |= ui
@@ -811,59 +848,61 @@ impl MesClickerApp {
 
         // Burst & Humanize Card
         card_frame(card_bg).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                changed |= toggle_pill(ui, &mut cfg.burst_enabled, t.burst, accent).changed();
-                ui.add_enabled_ui(cfg.burst_enabled, |ui| {
-                    ui.label(RichText::new(t.burst_clicks).size(11.5).color(TEXT_SECONDARY));
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut cfg.burst_clicks).range(1..=10))
-                        .changed();
-                    ui.label(RichText::new(t.burst_gap).size(11.5).color(TEXT_SECONDARY));
-                    changed |= ui
-                        .add(
-                            egui::DragValue::new(&mut cfg.burst_gap_ms)
-                                .range(0.0..=500.0)
-                                .speed(1.0)
-                                .suffix(" ms"),
-                        )
-                        .changed();
+            ui.add_enabled_ui(!cfg.turbo_enabled, |ui| {
+                ui.horizontal(|ui| {
+                    changed |= toggle_pill(ui, &mut cfg.burst_enabled, t.burst, accent).changed();
+                    ui.add_enabled_ui(cfg.burst_enabled, |ui| {
+                        ui.label(RichText::new(t.burst_clicks).size(11.5).color(TEXT_SECONDARY));
+                        changed |= ui
+                            .add(egui::DragValue::new(&mut cfg.burst_clicks).range(1..=10))
+                            .changed();
+                        ui.label(RichText::new(t.burst_gap).size(11.5).color(TEXT_SECONDARY));
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut cfg.burst_gap_ms)
+                                    .range(0.0..=500.0)
+                                    .speed(1.0)
+                                    .suffix(" ms"),
+                            )
+                            .changed();
+                    });
                 });
-            });
 
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                changed |= toggle_pill(ui, &mut cfg.spike_enabled, t.spike, accent).changed();
-                ui.add_enabled_ui(cfg.spike_enabled, |ui| {
-                    let mut chance_pct = (cfg.spike_chance * 100.0).round();
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut chance_pct)
-                                .range(0.0..=100.0)
-                                .speed(0.5)
-                                .suffix("%"),
-                        )
-                        .changed()
-                    {
-                        cfg.spike_chance = (chance_pct / 100.0).clamp(0.0, 1.0);
-                        changed = true;
-                    }
-                    changed |= ui
-                        .add(
-                            egui::DragValue::new(&mut cfg.spike_min_ms)
-                                .range(0.0..=5000.0)
-                                .speed(2.0)
-                                .suffix(" ms"),
-                        )
-                        .changed();
-                    ui.label(RichText::new("–").size(11.5).color(TEXT_MUTED));
-                    changed |= ui
-                        .add(
-                            egui::DragValue::new(&mut cfg.spike_max_ms)
-                                .range(0.0..=5000.0)
-                                .speed(2.0)
-                                .suffix(" ms"),
-                        )
-                        .changed();
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    changed |= toggle_pill(ui, &mut cfg.spike_enabled, t.spike, accent).changed();
+                    ui.add_enabled_ui(cfg.spike_enabled, |ui| {
+                        let mut chance_pct = (cfg.spike_chance * 100.0).round();
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut chance_pct)
+                                    .range(0.0..=100.0)
+                                    .speed(0.5)
+                                    .suffix("%"),
+                            )
+                            .changed()
+                        {
+                            cfg.spike_chance = (chance_pct / 100.0).clamp(0.0, 1.0);
+                            changed = true;
+                        }
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut cfg.spike_min_ms)
+                                    .range(0.0..=5000.0)
+                                    .speed(2.0)
+                                    .suffix(" ms"),
+                            )
+                            .changed();
+                        ui.label(RichText::new("–").size(11.5).color(TEXT_MUTED));
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut cfg.spike_max_ms)
+                                    .range(0.0..=5000.0)
+                                    .speed(2.0)
+                                    .suffix(" ms"),
+                            )
+                            .changed();
+                    });
                 });
             });
         });
@@ -1127,6 +1166,11 @@ fn draw_overlay_tab(
             .min_size(Vec2::new(124.0, 22.0));
             if ui.add(move_btn).clicked() {
                 cfg.overlay.locked = !cfg.overlay.locked;
+                changed = true;
+            }
+
+            if mini_button(ui, t.overlay_reset_pos, TEXT_SECONDARY).clicked() {
+                cfg.overlay.pos = [24.0, 24.0];
                 changed = true;
             }
         });

@@ -24,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const CPS_WINDOW: Duration = Duration::from_secs(1);
-const MAX_SAMPLES: usize = 2048;
+const MAX_SAMPLES: usize = 16384;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct CpsReading {

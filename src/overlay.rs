@@ -16,6 +16,7 @@ use crate::config::OverlayConfig;
 use crate::cps::CpsReading;
 
 const OVERLAY_VIEWPORT_ID: &str = "mesclicker_cps_overlay";
+const OVERLAY_TITLE: &str = "MesClicker Overlay";
 
 #[derive(Debug, Default)]
 pub struct OverlayState {
@@ -43,8 +44,6 @@ impl OverlayState {
         reading: CpsReading,
         closing: bool,
     ) -> OverlayUpdate {
-        self.sync_from_config(cfg);
-
         if !cfg.enabled || closing {
             self.last_passthrough = None;
             self.last_size = None;
@@ -69,9 +68,10 @@ impl OverlayState {
 
         let viewport_id = ViewportId::from_hash_of(OVERLAY_VIEWPORT_ID);
         let builder = ViewportBuilder::default()
-            .with_title("MesClicker Overlay")
+            .with_title(OVERLAY_TITLE)
             .with_decorations(false)
             .with_transparent(true)
+            .with_visible(true)
             .with_always_on_top()
             .with_taskbar(false)
             .with_resizable(false)
@@ -99,6 +99,12 @@ impl OverlayState {
             if self.last_passthrough != Some(is_locked) {
                 ov_ctx.send_viewport_cmd(ViewportCommand::MousePassthrough(is_locked));
                 self.last_passthrough = Some(is_locked);
+            }
+
+            // Work around winit adding WS_EX_LAYERED on MousePassthrough(true)
+            // without calling SetLayeredWindowAttributes (which leaves alpha=0).
+            if is_locked {
+                ensure_overlay_layered_alpha();
             }
 
             let target_size = [win_size.x, win_size.y];
@@ -197,6 +203,47 @@ impl OverlayState {
         OverlayUpdate {
             changed,
             next_repaint: Some(refresh),
+        }
+    }
+}
+
+fn ensure_overlay_layered_alpha() {
+    use windows::core::w;
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, GetLayeredWindowAttributes, GetWindowLongW, GetWindowThreadProcessId,
+        SetLayeredWindowAttributes, GWL_EXSTYLE, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA,
+        WS_EX_LAYERED,
+    };
+
+    unsafe {
+        let Ok(hwnd) = FindWindowW(None, w!("MesClicker Overlay")) else {
+            return;
+        };
+
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != std::process::id() {
+            return;
+        }
+
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex_style & WS_EX_LAYERED.0) != 0 {
+            let mut alpha = 0u8;
+            let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+            let needs_fix = GetLayeredWindowAttributes(
+                hwnd,
+                None,
+                Some(&mut alpha),
+                Some(&mut flags),
+            )
+            .is_err()
+                || (flags.0 & LWA_ALPHA.0) == 0
+                || alpha != 255;
+
+            if needs_fix {
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+            }
         }
     }
 }

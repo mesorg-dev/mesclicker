@@ -161,6 +161,9 @@ fn format_cps_value(value: f64) -> String {
 pub struct ClickProfile {
     pub name: String,
     pub cps: f64,
+    pub turbo_enabled: bool,
+    pub turbo_cps: f64,
+    pub turbo_uncapped: bool,
     pub jitter_enabled: bool,
     pub jitter_min_cps: f64,
     pub jitter_max_cps: f64,
@@ -186,6 +189,9 @@ impl Default for ClickProfile {
         Self {
             name: "Default".to_owned(),
             cps: 10.0,
+            turbo_enabled: false,
+            turbo_cps: 500.0,
+            turbo_uncapped: false,
             jitter_enabled: true,
             jitter_min_cps: 8.0,
             jitter_max_cps: 12.0,
@@ -212,6 +218,11 @@ impl Default for ClickProfile {
 pub struct Config {
     /// Base clicks per second (1..=100).
     pub cps: f64,
+
+    /// Ultra-high CPS mode (100..=5000 or uncapped).
+    pub turbo_enabled: bool,
+    pub turbo_cps: f64,
+    pub turbo_uncapped: bool,
 
     /// Enables normally-distributed CPS jitter.
     pub jitter_enabled: bool,
@@ -278,6 +289,9 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             cps: 10.0,
+            turbo_enabled: false,
+            turbo_cps: 500.0,
+            turbo_uncapped: false,
             jitter_enabled: true,
             jitter_min_cps: 8.0,
             jitter_max_cps: 12.0,
@@ -404,6 +418,7 @@ impl Config {
     pub fn sanitize(&mut self) {
         sanitize_click_fields(
             &mut self.cps,
+            &mut self.turbo_cps,
             &mut self.jitter_min_cps,
             &mut self.jitter_max_cps,
             &mut self.duty_min,
@@ -423,6 +438,7 @@ impl Config {
         for profile in &mut self.profiles {
             sanitize_click_fields(
                 &mut profile.cps,
+                &mut profile.turbo_cps,
                 &mut profile.jitter_min_cps,
                 &mut profile.jitter_max_cps,
                 &mut profile.duty_min,
@@ -447,6 +463,9 @@ impl Config {
         let profile = ClickProfile {
             name: trimmed.to_owned(),
             cps: self.cps,
+            turbo_enabled: self.turbo_enabled,
+            turbo_cps: self.turbo_cps,
+            turbo_uncapped: self.turbo_uncapped,
             jitter_enabled: self.jitter_enabled,
             jitter_min_cps: self.jitter_min_cps,
             jitter_max_cps: self.jitter_max_cps,
@@ -485,6 +504,9 @@ impl Config {
         };
 
         self.cps = profile.cps;
+        self.turbo_enabled = profile.turbo_enabled;
+        self.turbo_cps = profile.turbo_cps;
+        self.turbo_uncapped = profile.turbo_uncapped;
         self.jitter_enabled = profile.jitter_enabled;
         self.jitter_min_cps = profile.jitter_min_cps;
         self.jitter_max_cps = profile.jitter_max_cps;
@@ -556,6 +578,7 @@ impl Config {
 #[allow(clippy::too_many_arguments)]
 fn sanitize_click_fields(
     cps: &mut f64,
+    turbo_cps: &mut f64,
     jitter_min_cps: &mut f64,
     jitter_max_cps: &mut f64,
     duty_min: &mut f64,
@@ -568,6 +591,7 @@ fn sanitize_click_fields(
     hotkey: &mut Option<Hotkey>,
 ) {
     *cps = clamp_finite(*cps, 1.0, 100.0, 10.0);
+    *turbo_cps = clamp_finite(*turbo_cps, 100.0, 5000.0, 500.0);
 
     *jitter_min_cps = clamp_finite(*jitter_min_cps, 1.0, 100.0, 8.0);
     *jitter_max_cps = clamp_finite(*jitter_max_cps, 1.0, 100.0, 12.0);
@@ -767,6 +791,7 @@ mod tests {
     fn sanitize_clamps_and_orders_ranges() {
         let mut cfg = Config {
             cps: 500.0,
+            turbo_cps: 99_999.0,
             jitter_min_cps: 25.0,
             jitter_max_cps: 5.0,
             duty_min: 0.90,
@@ -783,6 +808,7 @@ mod tests {
         cfg.sanitize();
 
         assert_eq!(cfg.cps, 100.0);
+        assert_eq!(cfg.turbo_cps, 5000.0);
         assert_eq!(cfg.jitter_min_cps, 5.0);
         assert_eq!(cfg.jitter_max_cps, 25.0);
         assert_eq!(cfg.duty_min, 0.20);

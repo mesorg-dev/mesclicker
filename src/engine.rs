@@ -312,6 +312,11 @@ fn run_click_session(shared: &Shared) {
             break;
         }
 
+        if config.turbo_enabled {
+            run_turbo_session(shared);
+            continue;
+        }
+
         if config.spike_enabled && rng.random_bool(config.spike_chance.clamp(0.0, 1.0)) {
             let pause_ms = uniform(&mut rng, config.spike_min_ms, config.spike_max_ms).max(0.0);
             if !sleep_interruptible(shared, Duration::from_secs_f64(pause_ms / 1000.0)) {
@@ -381,6 +386,71 @@ fn run_click_session(shared: &Shared) {
         let elapsed = cycle_start.elapsed();
         if elapsed < interval && !sleep_interruptible(shared, interval - elapsed) {
             break;
+        }
+    }
+}
+
+fn run_turbo_session(shared: &Shared) {
+    let mut config = shared.config_snapshot();
+    let mut tick: u32 = 0;
+
+    while shared.active.load(Ordering::Acquire) && !shared.shutdown.load(Ordering::Acquire) {
+        if tick.is_multiple_of(16) {
+            config = shared.config_snapshot();
+            if !config.turbo_enabled {
+                break;
+            }
+            if shared.paused_for_bind.load(Ordering::Acquire)
+                || (config.disable_in_own_window && own_window_is_foreground())
+            {
+                if !sleep_interruptible(shared, Duration::from_millis(10)) {
+                    break;
+                }
+                continue;
+            }
+        }
+        tick = tick.wrapping_add(1);
+
+        if limit_reached(&config, shared) {
+            shared.stop_due_to_limit();
+            break;
+        }
+
+        if config.turbo_uncapped {
+            send_click_pair(config.button);
+            shared.clicks.fetch_add(1, Ordering::Relaxed);
+            // Brief sub-100us yield keeps the Windows input pump and cursor responsive.
+            spin_sleep::sleep(Duration::from_micros(60));
+            continue;
+        }
+
+        let cycle_start = Instant::now();
+        let interval = Duration::from_secs_f64(1.0 / config.turbo_cps.clamp(100.0, 5000.0));
+
+        if interval >= Duration::from_millis(4) {
+            let mut guard = ButtonGuard::press(config.button);
+            let hold = interval.mul_f64(0.25).min(Duration::from_millis(2));
+            let held = sleep_interruptible(shared, hold);
+            guard.release();
+            if !held {
+                break;
+            }
+        } else {
+            send_click_pair(config.button);
+        }
+
+        shared.clicks.fetch_add(1, Ordering::Relaxed);
+
+        let elapsed = cycle_start.elapsed();
+        if elapsed < interval {
+            let rem = interval - elapsed;
+            if rem > Duration::from_millis(40) {
+                if !sleep_interruptible(shared, rem) {
+                    break;
+                }
+            } else {
+                spin_sleep::sleep(rem);
+            }
         }
     }
 }
@@ -499,6 +569,19 @@ impl Drop for ButtonGuard {
 }
 
 fn send_button(button: ClickButton, down: bool) {
+    let input = make_mouse_input(button, down);
+    let _ = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
+}
+
+fn send_click_pair(button: ClickButton) {
+    let inputs = [
+        make_mouse_input(button, true),
+        make_mouse_input(button, false),
+    ];
+    let _ = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+}
+
+fn make_mouse_input(button: ClickButton, down: bool) -> INPUT {
     let (flags, mouse_data) = match button {
         ClickButton::Left => (
             if down {
@@ -542,7 +625,7 @@ fn send_button(button: ClickButton, down: bool) {
         ),
     };
 
-    let input = INPUT {
+    INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
             mi: MOUSEINPUT {
@@ -554,7 +637,5 @@ fn send_button(button: ClickButton, down: bool) {
                 dwExtraInfo: 0,
             },
         },
-    };
-
-    let _ = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
+    }
 }
