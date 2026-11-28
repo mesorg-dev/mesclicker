@@ -29,6 +29,14 @@ impl Hotkey {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+pub enum Language {
+    #[default]
+    En,
+    Ru,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum ClickButton {
     #[default]
     Left,
@@ -261,6 +269,9 @@ pub struct Config {
 
     /// Settings for the upcoming CPS overlay window.
     pub overlay: OverlayConfig,
+
+    /// Interface language.
+    pub language: Language,
 }
 
 impl Default for Config {
@@ -292,6 +303,7 @@ impl Default for Config {
             profiles: vec![ClickProfile::default()],
             active_profile: Some("Default".to_owned()),
             overlay: OverlayConfig::default(),
+            language: Language::En,
         }
     }
 }
@@ -791,6 +803,7 @@ mod tests {
         cfg.mode = ClickMode::Hold;
         cfg.hotkey = Some(Hotkey(0x05));
         cfg.block_hotkey_in_apps = true;
+        cfg.language = Language::Ru;
         cfg.click_limit = 250;
 
         let json = serde_json::to_string_pretty(&cfg).expect("serialize config");
@@ -803,6 +816,7 @@ mod tests {
         assert_eq!(parsed.hotkey, Some(Hotkey(0x05)));
         assert_eq!(parsed.hotkey_label(), "MB4");
         assert!(parsed.block_hotkey_in_apps);
+        assert_eq!(parsed.language, Language::Ru);
         assert_eq!(parsed.blocked_side_vk(), Some(0x05));
         assert_eq!(parsed.click_limit, 250);
     }

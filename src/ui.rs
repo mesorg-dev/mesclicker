@@ -16,9 +16,10 @@ use image::GenericImage;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
 use crate::background::BackgroundManager;
-use crate::config::{ClickButton, ClickMode, Config, Hotkey, OverlayDisplay};
+use crate::config::{ClickButton, ClickMode, Config, Hotkey, Language, OverlayDisplay};
 use crate::cps::{CpsCounter, PhysicalMouseState};
 use crate::engine::Engine;
+use crate::i18n::{self, Strings};
 use crate::overlay::OverlayState;
 
 const BG_BASE: Color32 = Color32::from_rgb(10, 10, 12);
@@ -371,6 +372,7 @@ impl eframe::App for MesClickerApp {
         };
 
         let mut minimize_requested = false;
+        let t = i18n::tr(cfg.language);
 
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(BG_BASE))
@@ -391,7 +393,7 @@ impl eframe::App for MesClickerApp {
                 minimize_requested = draw_topbar(ui, &ctx, topbar_bg, accent, active);
 
                 ui.add_space(6.0);
-                draw_tab_bar(ui, &mut self.tab, accent, card_bg);
+                changed |= draw_tab_bar(ui, &mut self.tab, &mut cfg.language, t, accent, card_bg);
                 ui.add_space(8.0);
 
                 let content_rect = ui.available_rect_before_wrap().shrink2(Vec2::new(12.0, 0.0));
@@ -405,6 +407,7 @@ impl eframe::App for MesClickerApp {
                                     changed |= self.draw_clicker_tab(
                                         ui,
                                         &mut cfg,
+                                        t,
                                         card_bg,
                                         accent,
                                         active,
@@ -419,6 +422,7 @@ impl eframe::App for MesClickerApp {
                                     changed |= draw_overlay_tab(
                                         ui,
                                         &mut cfg,
+                                        t,
                                         card_bg,
                                         accent,
                                         reading.left,
@@ -427,7 +431,7 @@ impl eframe::App for MesClickerApp {
                                 }
                                 Tab::Appearance => {
                                     changed |= self.draw_appearance_tab(
-                                        ui, &ctx, &mut cfg, card_bg, accent,
+                                        ui, &ctx, &mut cfg, t, card_bg, accent,
                                     );
                                 }
                             }
@@ -516,6 +520,7 @@ impl MesClickerApp {
         &mut self,
         ui: &mut Ui,
         cfg: &mut Config,
+        t: &Strings,
         card_bg: Color32,
         accent: Color32,
         active: bool,
@@ -538,11 +543,11 @@ impl MesClickerApp {
                     TEXT_MUTED
                 };
                 let status_text = if active {
-                    "ACTIVE"
+                    t.status_active
                 } else if limit_reached {
-                    "LIMIT"
+                    t.status_limit
                 } else {
-                    "IDLE"
+                    t.status_idle
                 };
 
                 let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
@@ -559,14 +564,15 @@ impl MesClickerApp {
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(format!(
-                        "LMB {left_cps:.1} | RMB {right_cps:.1} ({total_cps:.1})"
+                        "{} {left_cps:.1} | {} {right_cps:.1} ({total_cps:.1})",
+                        t.btn_lmb, t.btn_rmb
                     ))
                     .size(11.0)
                     .color(TEXT_SECONDARY),
                 );
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let toggle_label = if active { "Stop" } else { "Start" };
+                    let toggle_label = if active { t.btn_stop } else { t.btn_start };
                     let btn = egui::Button::new(
                         RichText::new(toggle_label)
                             .size(12.0)
@@ -582,9 +588,14 @@ impl MesClickerApp {
                     }
 
                     let hotkey_text = if self.listening_for_bind {
-                        "Press any key...".to_owned()
+                        t.bind_listening.to_owned()
                     } else {
-                        format!("Bind: {}", cfg.hotkey_label())
+                        let key_label = if cfg.hotkey.is_none() {
+                            t.bind_none.to_owned()
+                        } else {
+                            cfg.hotkey_label()
+                        };
+                        format!("{}: {key_label}", t.bind_prefix)
                     };
                     let hk_btn = egui::Button::new(
                         RichText::new(hotkey_text).size(11.5).color(if self.listening_for_bind {
@@ -622,7 +633,7 @@ impl MesClickerApp {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(format!("Clicks: {clicks}"))
+                    RichText::new(format!("{}: {clicks}", t.clicks_prefix))
                         .size(11.0)
                         .color(TEXT_MUTED),
                 );
@@ -636,7 +647,7 @@ impl MesClickerApp {
                 if self.listening_for_bind {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
-                            RichText::new("Any key / mouse (Esc cancel, Del/Bksp clear)")
+                            RichText::new(t.bind_hint)
                                 .size(10.5)
                                 .color(TEXT_SECONDARY),
                         );
@@ -650,11 +661,9 @@ impl MesClickerApp {
             {
                 ui.add_space(2.0);
                 ui.label(
-                    RichText::new(
-                        "Warning: LMB Toggle for LMB clicks may conflict; Hold mode is recommended.",
-                    )
-                    .size(10.5)
-                    .color(Color32::from_rgb(205, 165, 110)),
+                    RichText::new(t.lmb_toggle_warning)
+                        .size(10.5)
+                        .color(Color32::from_rgb(205, 165, 110)),
                 );
             }
         });
@@ -664,24 +673,27 @@ impl MesClickerApp {
         // Input & Mode Card
         card_frame(card_bg).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Button").size(12.0).color(TEXT_SECONDARY));
+                ui.label(RichText::new(t.button_label).size(12.0).color(TEXT_SECONDARY));
                 changed |= segmented_choice(
                     ui,
                     &mut cfg.button,
                     &[
-                        (ClickButton::Left, "LMB"),
-                        (ClickButton::Right, "RMB"),
-                        (ClickButton::Middle, "MMB"),
+                        (ClickButton::Left, t.btn_lmb),
+                        (ClickButton::Right, t.btn_rmb),
+                        (ClickButton::Middle, t.btn_mmb),
                     ],
                     accent,
                 );
 
-                ui.add_space(10.0);
-                ui.label(RichText::new("Mode").size(12.0).color(TEXT_SECONDARY));
+                ui.add_space(8.0);
+                ui.label(RichText::new(t.mode_label).size(12.0).color(TEXT_SECONDARY));
                 changed |= segmented_choice(
                     ui,
                     &mut cfg.mode,
-                    &[(ClickMode::Toggle, "Toggle"), (ClickMode::Hold, "Hold")],
+                    &[
+                        (ClickMode::Toggle, t.mode_toggle),
+                        (ClickMode::Hold, t.mode_hold),
+                    ],
                     accent,
                 );
 
@@ -689,10 +701,10 @@ impl MesClickerApp {
                     changed |= toggle_pill(
                         ui,
                         &mut cfg.disable_in_own_window,
-                        "Safe UI",
+                        t.safe_ui,
                         accent,
                     )
-                    .on_hover_text("Disable clicking while MesClicker window is focused")
+                    .on_hover_text(t.safe_ui_hover)
                     .changed();
                 });
             });
@@ -702,10 +714,10 @@ impl MesClickerApp {
                 changed |= toggle_pill(
                     ui,
                     &mut cfg.block_hotkey_in_apps,
-                    "Block hotkey in browser/apps",
+                    t.block_hotkey,
                     accent,
                 )
-                .on_hover_text("Suppress assigned MB4/MB5 side button in browsers and games")
+                .on_hover_text(t.block_hotkey_hover)
                 .changed();
             });
         });
@@ -715,7 +727,7 @@ impl MesClickerApp {
         // Rate & Timing Card
         card_frame(card_bg).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Target CPS").size(12.0).color(TEXT_PRIMARY));
+                ui.label(RichText::new(t.target_cps).size(12.0).color(TEXT_PRIMARY));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
                         RichText::new(format!("{:.1}", cfg.cps))
@@ -734,24 +746,24 @@ impl MesClickerApp {
 
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                changed |= toggle_pill(ui, &mut cfg.jitter_enabled, "Jitter", accent).changed();
+                changed |= toggle_pill(ui, &mut cfg.jitter_enabled, t.jitter, accent).changed();
                 ui.add_enabled_ui(cfg.jitter_enabled, |ui| {
-                    ui.label(RichText::new("Min").size(11.5).color(TEXT_SECONDARY));
+                    ui.label(RichText::new(t.min_label).size(11.5).color(TEXT_SECONDARY));
                     changed |= ui
                         .add(
                             egui::DragValue::new(&mut cfg.jitter_min_cps)
                                 .range(1.0..=100.0)
                                 .speed(0.2)
-                                .suffix(" cps"),
+                                .suffix(t.cps_suffix),
                         )
                         .changed();
-                    ui.label(RichText::new("Max").size(11.5).color(TEXT_SECONDARY));
+                    ui.label(RichText::new(t.max_label).size(11.5).color(TEXT_SECONDARY));
                     changed |= ui
                         .add(
                             egui::DragValue::new(&mut cfg.jitter_max_cps)
                                 .range(1.0..=100.0)
                                 .speed(0.2)
-                                .suffix(" cps"),
+                                .suffix(t.cps_suffix),
                         )
                         .changed();
                 });
@@ -759,7 +771,7 @@ impl MesClickerApp {
 
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Duty Cycle %").size(11.5).color(TEXT_SECONDARY));
+                ui.label(RichText::new(t.duty_cycle).size(11.5).color(TEXT_SECONDARY));
                 let mut min_pct = (cfg.duty_min * 100.0).round();
                 let mut max_pct = (cfg.duty_max * 100.0).round();
                 let min_resp = ui.add(
@@ -788,9 +800,9 @@ impl MesClickerApp {
                                 .range(0..=1_000_000)
                                 .speed(5.0),
                         )
-                        .on_hover_text("0 = unlimited")
+                        .on_hover_text(t.limit_hover)
                         .changed();
-                    ui.label(RichText::new("Limit").size(11.5).color(TEXT_SECONDARY));
+                    ui.label(RichText::new(t.limit_label).size(11.5).color(TEXT_SECONDARY));
                 });
             });
         });
@@ -800,13 +812,13 @@ impl MesClickerApp {
         // Burst & Humanize Card
         card_frame(card_bg).show(ui, |ui| {
             ui.horizontal(|ui| {
-                changed |= toggle_pill(ui, &mut cfg.burst_enabled, "Burst", accent).changed();
+                changed |= toggle_pill(ui, &mut cfg.burst_enabled, t.burst, accent).changed();
                 ui.add_enabled_ui(cfg.burst_enabled, |ui| {
-                    ui.label(RichText::new("Clicks").size(11.5).color(TEXT_SECONDARY));
+                    ui.label(RichText::new(t.burst_clicks).size(11.5).color(TEXT_SECONDARY));
                     changed |= ui
                         .add(egui::DragValue::new(&mut cfg.burst_clicks).range(1..=10))
                         .changed();
-                    ui.label(RichText::new("Gap").size(11.5).color(TEXT_SECONDARY));
+                    ui.label(RichText::new(t.burst_gap).size(11.5).color(TEXT_SECONDARY));
                     changed |= ui
                         .add(
                             egui::DragValue::new(&mut cfg.burst_gap_ms)
@@ -820,7 +832,7 @@ impl MesClickerApp {
 
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                changed |= toggle_pill(ui, &mut cfg.spike_enabled, "Spike", accent).changed();
+                changed |= toggle_pill(ui, &mut cfg.spike_enabled, t.spike, accent).changed();
                 ui.add_enabled_ui(cfg.spike_enabled, |ui| {
                     let mut chance_pct = (cfg.spike_chance * 100.0).round();
                     if ui
@@ -861,17 +873,17 @@ impl MesClickerApp {
         // Profiles Card
         card_frame(card_bg).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Profiles").size(12.0).color(TEXT_SECONDARY));
+                ui.label(RichText::new(t.profiles).size(12.0).color(TEXT_SECONDARY));
 
                 let selected_label = cfg
                     .active_profile
                     .clone()
-                    .unwrap_or_else(|| "Custom".to_owned());
+                    .unwrap_or_else(|| t.profile_custom.to_owned());
 
                 let mut apply_idx: Option<usize> = None;
                 egui::ComboBox::from_id_salt("profile_select")
                     .selected_text(selected_label)
-                    .width(110.0)
+                    .width(105.0)
                     .show_ui(ui, |ui| {
                         for (idx, profile) in cfg.profiles.iter().enumerate() {
                             let is_sel =
@@ -891,11 +903,12 @@ impl MesClickerApp {
 
                 ui.add(
                     egui::TextEdit::singleline(&mut self.profile_name_input)
-                        .hint_text("Preset name")
-                        .desired_width(92.0),
+                        .hint_text(t.profile_hint)
+                        .desired_width(88.0),
                 );
 
-                if mini_button(ui, "Save", accent).clicked() && !self.profile_name_input.trim().is_empty()
+                if mini_button(ui, t.save, accent).clicked()
+                    && !self.profile_name_input.trim().is_empty()
                 {
                     cfg.save_profile(&self.profile_name_input);
                     changed = true;
@@ -905,7 +918,8 @@ impl MesClickerApp {
                     cfg.profiles.iter().position(|p| p.name == name)
                 });
                 if let Some(idx) = active_idx {
-                    if cfg.profiles.len() > 1 && mini_button(ui, "Del", TEXT_SECONDARY).clicked() {
+                    if cfg.profiles.len() > 1 && mini_button(ui, t.delete, TEXT_SECONDARY).clicked()
+                    {
                         cfg.delete_profile(idx);
                         changed = true;
                     }
@@ -921,20 +935,40 @@ impl MesClickerApp {
         ui: &mut Ui,
         ctx: &egui::Context,
         cfg: &mut Config,
+        t: &Strings,
         card_bg: Color32,
         accent: Color32,
     ) -> bool {
         let mut changed = false;
 
         card_frame(card_bg).show(ui, |ui| {
-            ui.label(RichText::new("Background").size(12.5).strong().color(TEXT_PRIMARY));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(t.language).size(12.5).strong().color(TEXT_PRIMARY));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    changed |= segmented_choice(
+                        ui,
+                        &mut cfg.language,
+                        &[(Language::En, "English"), (Language::Ru, "Русский")],
+                        accent,
+                    );
+                });
+            });
+        });
+
+        ui.add_space(6.0);
+
+        card_frame(card_bg).show(ui, |ui| {
+            ui.label(RichText::new(t.background).size(12.5).strong().color(TEXT_PRIMARY));
             ui.add_space(4.0);
 
             ui.horizontal(|ui| {
                 let choosing = self.file_picker_rx.is_some();
-                let pick_text = if choosing { "Dialog open..." } else { "Choose Image / GIF" };
+                let pick_text = if choosing { t.dialog_open } else { t.choose_bg };
                 if ui
-                    .add_enabled(!choosing, egui::Button::new(pick_text).corner_radius(CornerRadius::same(5)))
+                    .add_enabled(
+                        !choosing,
+                        egui::Button::new(pick_text).corner_radius(CornerRadius::same(5)),
+                    )
                     .clicked()
                 {
                     self.open_background_picker(ctx);
@@ -943,7 +977,7 @@ impl MesClickerApp {
                 if ui
                     .add_enabled(
                         cfg.background_path.is_some(),
-                        egui::Button::new("Clear").corner_radius(CornerRadius::same(5)),
+                        egui::Button::new(t.clear).corner_radius(CornerRadius::same(5)),
                     )
                     .clicked()
                 {
@@ -959,17 +993,22 @@ impl MesClickerApp {
                 .as_ref()
                 .and_then(|p| p.file_name())
                 .map_or_else(
-                    || "Solid monochrome dark (#0A0A0C)".to_owned(),
+                    || t.solid_bg.to_owned(),
                     |name| name.to_string_lossy().into_owned(),
                 );
             let status_suffix = if self.background.is_loading() {
-                " — decoding...".to_owned()
+                format!(" — {}", t.status_decoding)
             } else if let Some(err) = self.background.last_error() {
-                format!(" — error: {err}")
+                format!(" — {}: {err}", t.status_error)
             } else if self.background.is_animated() {
-                format!(" — GIF ({} frames)", self.background.frame_count())
+                format!(
+                    " — {} ({} {})",
+                    t.status_gif,
+                    self.background.frame_count(),
+                    t.status_frames
+                )
             } else if self.background.frame_count() == 1 {
-                " — static".to_owned()
+                format!(" — {}", t.status_static)
             } else {
                 String::new()
             };
@@ -980,14 +1019,14 @@ impl MesClickerApp {
             );
         });
 
-        ui.add_space(8.0);
+        ui.add_space(6.0);
 
         card_frame(card_bg).show(ui, |ui| {
-            ui.label(RichText::new("Surface & Contrast").size(12.5).strong().color(TEXT_PRIMARY));
+            ui.label(RichText::new(t.surface_contrast).size(12.5).strong().color(TEXT_PRIMARY));
             ui.add_space(6.0);
 
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Background dimming").size(12.0).color(TEXT_SECONDARY));
+                ui.label(RichText::new(t.bg_dimming).size(12.0).color(TEXT_SECONDARY));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
                         RichText::new(format!("{:.0}%", cfg.background_dimming * 100.0))
@@ -1002,7 +1041,7 @@ impl MesClickerApp {
 
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Panel opacity").size(12.0).color(TEXT_SECONDARY));
+                ui.label(RichText::new(t.panel_opacity).size(12.0).color(TEXT_SECONDARY));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
                         RichText::new(format!("{:.0}%", cfg.panel_opacity * 100.0))
@@ -1016,10 +1055,10 @@ impl MesClickerApp {
                 .changed();
         });
 
-        ui.add_space(8.0);
+        ui.add_space(6.0);
 
         card_frame(card_bg).show(ui, |ui| {
-            ui.label(RichText::new("Accent Color").size(12.5).strong().color(TEXT_PRIMARY));
+            ui.label(RichText::new(t.accent_color).size(12.5).strong().color(TEXT_PRIMARY));
             ui.add_space(6.0);
 
             ui.horizontal(|ui| {
@@ -1054,6 +1093,7 @@ impl MesClickerApp {
 fn draw_overlay_tab(
     ui: &mut Ui,
     cfg: &mut Config,
+    t: &Strings,
     card_bg: Color32,
     accent: Color32,
     left_cps: f64,
@@ -1063,13 +1103,13 @@ fn draw_overlay_tab(
 
     card_frame(card_bg).show(ui, |ui| {
         ui.horizontal(|ui| {
-            changed |= toggle_pill(ui, &mut cfg.overlay.enabled, "Enable Overlay", accent).changed();
+            changed |= toggle_pill(ui, &mut cfg.overlay.enabled, t.overlay_enable, accent).changed();
             ui.add_space(6.0);
 
             let move_label = if cfg.overlay.locked {
-                "Unlock / Move Overlay"
+                t.overlay_unlock
             } else {
-                "Lock Overlay"
+                t.overlay_lock
             };
             let unlocked = !cfg.overlay.locked;
             let move_btn = egui::Button::new(
@@ -1093,14 +1133,14 @@ fn draw_overlay_tab(
 
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Counters").size(12.0).color(TEXT_SECONDARY));
+            ui.label(RichText::new(t.overlay_counters).size(12.0).color(TEXT_SECONDARY));
             changed |= segmented_choice(
                 ui,
                 &mut cfg.overlay.display,
                 &[
-                    (OverlayDisplay::Both, "LMB + RMB"),
-                    (OverlayDisplay::LeftOnly, "LMB"),
-                    (OverlayDisplay::RightOnly, "RMB"),
+                    (OverlayDisplay::Both, t.overlay_both),
+                    (OverlayDisplay::LeftOnly, t.btn_lmb),
+                    (OverlayDisplay::RightOnly, t.btn_rmb),
                 ],
                 accent,
             );
@@ -1108,12 +1148,13 @@ fn draw_overlay_tab(
 
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            changed |= toggle_pill(ui, &mut cfg.overlay.show_border, "Thin border", accent).changed();
+            changed |= toggle_pill(ui, &mut cfg.overlay.show_border, t.overlay_border, accent)
+                .changed();
             ui.add_space(6.0);
             changed |= toggle_pill(
                 ui,
                 &mut cfg.overlay.highlight_on_active,
-                "Highlight when active",
+                t.overlay_highlight,
                 accent,
             )
             .changed();
@@ -1124,7 +1165,7 @@ fn draw_overlay_tab(
 
     card_frame(card_bg).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Font size").size(12.0).color(TEXT_SECONDARY));
+            ui.label(RichText::new(t.font_size).size(12.0).color(TEXT_SECONDARY));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new(format!("{:.0} px", cfg.overlay.font_size))
@@ -1143,7 +1184,7 @@ fn draw_overlay_tab(
 
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Background opacity").size(12.0).color(TEXT_SECONDARY));
+            ui.label(RichText::new(t.bg_opacity).size(12.0).color(TEXT_SECONDARY));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new(format!("{:.0}%", cfg.overlay.bg_opacity * 100.0))
@@ -1158,16 +1199,16 @@ fn draw_overlay_tab(
 
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Text color").size(12.0).color(TEXT_SECONDARY));
+            ui.label(RichText::new(t.text_color).size(12.0).color(TEXT_SECONDARY));
             changed |= ui.color_edit_button_srgb(&mut cfg.overlay.text_color).changed();
             ui.add_space(10.0);
-            ui.label(RichText::new("Format").size(12.0).color(TEXT_SECONDARY));
+            ui.label(RichText::new(t.format_label).size(12.0).color(TEXT_SECONDARY));
             changed |= ui
                 .add(
                     egui::TextEdit::singleline(&mut cfg.overlay.text_format)
-                        .desired_width(150.0),
+                        .desired_width(140.0),
                 )
-                .on_hover_text("Placeholders: {left}, {right}, {total}")
+                .on_hover_text(t.format_hover)
                 .changed();
         });
     });
@@ -1176,21 +1217,21 @@ fn draw_overlay_tab(
 
     card_frame(card_bg).show(ui, |ui| {
         let status_label = if !cfg.overlay.enabled {
-            "Disabled".to_owned()
+            t.overlay_disabled.to_owned()
         } else if cfg.overlay.locked {
             format!(
-                "Click-through · {:.0}, {:.0}",
-                cfg.overlay.pos[0], cfg.overlay.pos[1]
+                "{} · {:.0}, {:.0}",
+                t.overlay_clickthrough, cfg.overlay.pos[0], cfg.overlay.pos[1]
             )
         } else {
             format!(
-                "Unlocked (drag overlay) · {:.0}, {:.0}",
-                cfg.overlay.pos[0], cfg.overlay.pos[1]
+                "{} · {:.0}, {:.0}",
+                t.overlay_unlocked, cfg.overlay.pos[0], cfg.overlay.pos[1]
             )
         };
 
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Preview").size(12.0).color(TEXT_SECONDARY));
+            ui.label(RichText::new(t.preview).size(12.0).color(TEXT_SECONDARY));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(RichText::new(status_label).size(10.5).color(TEXT_MUTED));
             });
@@ -1323,7 +1364,15 @@ fn draw_topbar(
     false
 }
 
-fn draw_tab_bar(ui: &mut Ui, current: &mut Tab, accent: Color32, card_bg: Color32) {
+fn draw_tab_bar(
+    ui: &mut Ui,
+    current: &mut Tab,
+    language: &mut Language,
+    t: &Strings,
+    accent: Color32,
+    card_bg: Color32,
+) -> bool {
+    let mut lang_changed = false;
     ui.horizontal(|ui| {
         ui.add_space(12.0);
         Frame::NONE
@@ -1334,9 +1383,9 @@ fn draw_tab_bar(ui: &mut Ui, current: &mut Tab, accent: Color32, card_bg: Color3
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 for (tab, label) in [
-                    (Tab::Clicker, "Clicker"),
-                    (Tab::Overlay, "Overlay"),
-                    (Tab::Appearance, "Appearance"),
+                    (Tab::Clicker, t.tab_clicker),
+                    (Tab::Overlay, t.tab_overlay),
+                    (Tab::Appearance, t.tab_appearance),
                 ] {
                     let selected = *current == tab;
                     let btn = egui::Button::new(
@@ -1362,7 +1411,25 @@ fn draw_tab_bar(ui: &mut Ui, current: &mut Tab, accent: Color32, card_bg: Color3
                     }
                 }
             });
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add_space(12.0);
+            Frame::NONE
+                .fill(card_bg)
+                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::same(3))
+                .show(ui, |ui| {
+                    lang_changed = segmented_choice(
+                        ui,
+                        language,
+                        &[(Language::En, "EN"), (Language::Ru, "RU")],
+                        accent,
+                    );
+                });
+        });
     });
+    lang_changed
 }
 
 fn card_frame(bg: Color32) -> Frame {

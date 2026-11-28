@@ -8,6 +8,8 @@ mod config;
 mod cps;
 #[cfg(windows)]
 mod engine;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod i18n;
 #[cfg(windows)]
 mod overlay;
 #[cfg(windows)]
