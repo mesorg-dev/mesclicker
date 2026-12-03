@@ -24,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const CPS_WINDOW: Duration = Duration::from_secs(1);
-const MAX_SAMPLES: usize = 16384;
+const MAX_SAMPLES: usize = 65536;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct CpsReading {
@@ -85,8 +85,8 @@ struct CpsInner {
 impl Default for CpsInner {
     fn default() -> Self {
         Self {
-            left: Mutex::new(VecDeque::with_capacity(64)),
-            right: Mutex::new(VecDeque::with_capacity(64)),
+            left: Mutex::new(VecDeque::with_capacity(2048)),
+            right: Mutex::new(VecDeque::with_capacity(2048)),
             mouse: Arc::new(PhysicalMouseState::default()),
             blocked_side_vk: AtomicU16::new(0),
         }

@@ -1,19 +1,29 @@
-//! Clicking engine, hotkey monitor and WinAPI input backend.
+//! High-performance clicking engine, hotkey monitor, and WinAPI input backend.
 //!
-//! The worker thread blocks on a `Condvar` whenever the clicker is idle, so an
-//! inactive MesClicker uses no measurable CPU for clicking. A separate,
-//! low-frequency hotkey thread polls `GetAsyncKeyState` because mouse side
-//! buttons cannot be registered with `RegisterHotKey`.
+//! - The click worker thread runs at elevated Windows thread priority
+//!   (`THREAD_PRIORITY_HIGHEST`) and sleeps on a `Condvar` when idle (0% CPU).
+//! - Active configuration is published via a lock-free `ArcSwap<EngineConfig>`
+//!   plus an `AtomicU64` version counter, so the hot click loop performs zero
+//!   `Mutex` locks and zero heap allocations.
+//! - Windows multimedia timer resolution is raised to 1 ms (`timeBeginPeriod(1)`)
+//!   only for the duration of an active clicking session via an RAII guard, and
+//!   paired with a hybrid `thread::sleep` + `std::hint::spin_loop` waiter.
 
+use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwap;
 use rand::distr::Distribution;
 use rand::{Rng, RngExt};
 use rand_distr::Normal;
 
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN,
     MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN,
@@ -23,8 +33,75 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowThreadProcessId, XBUTTON1, XBUTTON2,
 };
 
-use crate::config::{ClickButton, ClickMode, Config};
+use crate::config::{ClickButton, ClickMode, Config, RampCurve, MAX_CPS, MIN_CPS};
 use crate::cps::PhysicalMouseState;
+
+const INPUT_SIZE: i32 = size_of::<INPUT>() as i32;
+
+/// Compact, allocation-free `Copy` snapshot consumed by the worker and hotkey threads.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EngineConfig {
+    pub cps: f64,
+    pub uncapped: bool,
+    pub jitter_enabled: bool,
+    pub jitter_min_cps: f64,
+    pub jitter_max_cps: f64,
+    pub ramp_enabled: bool,
+    pub ramp_start_cps: f64,
+    pub ramp_duration_ms: f64,
+    pub ramp_curve: RampCurve,
+    pub duty_enabled: bool,
+    pub duty_min: f64,
+    pub duty_max: f64,
+    pub button: ClickButton,
+    pub mode: ClickMode,
+    pub hotkey_vk: u16,
+    pub burst_enabled: bool,
+    pub burst_clicks: u32,
+    pub burst_gap_ms: f64,
+    pub spike_enabled: bool,
+    pub spike_chance: f64,
+    pub spike_min_ms: f64,
+    pub spike_max_ms: f64,
+    pub click_limit: u64,
+    pub disable_in_own_window: bool,
+}
+
+impl EngineConfig {
+    pub fn from_config(cfg: &Config) -> Self {
+        Self {
+            cps: cfg.cps.clamp(MIN_CPS, MAX_CPS),
+            uncapped: cfg.turbo_uncapped,
+            jitter_enabled: cfg.jitter_enabled,
+            jitter_min_cps: cfg.jitter_min_cps.clamp(MIN_CPS, MAX_CPS),
+            jitter_max_cps: cfg.jitter_max_cps.clamp(MIN_CPS, MAX_CPS),
+            ramp_enabled: cfg.ramp_enabled,
+            ramp_start_cps: cfg.ramp_start_cps.clamp(MIN_CPS, MAX_CPS),
+            ramp_duration_ms: cfg.ramp_duration_ms.clamp(50.0, 60_000.0),
+            ramp_curve: cfg.ramp_curve,
+            duty_enabled: cfg.duty_enabled,
+            duty_min: cfg.duty_min.clamp(0.01, 0.95),
+            duty_max: cfg.duty_max.clamp(0.01, 0.95),
+            button: cfg.button,
+            mode: cfg.mode,
+            hotkey_vk: cfg.hotkey.map_or(0, |hk| hk.0),
+            burst_enabled: cfg.burst_enabled,
+            burst_clicks: cfg.burst_clicks.clamp(1, 10),
+            burst_gap_ms: cfg.burst_gap_ms.clamp(0.0, 500.0),
+            spike_enabled: cfg.spike_enabled,
+            spike_chance: cfg.spike_chance.clamp(0.0, 1.0),
+            spike_min_ms: cfg.spike_min_ms.clamp(0.0, 5000.0),
+            spike_max_ms: cfg.spike_max_ms.clamp(0.0, 5000.0),
+            click_limit: cfg.click_limit,
+            disable_in_own_window: cfg.disable_in_own_window,
+        }
+    }
+
+    #[inline]
+    fn is_hard_fast_path(&self) -> bool {
+        !self.jitter_enabled && !self.ramp_enabled && !self.burst_enabled && !self.spike_enabled
+    }
+}
 
 /// Owns the worker and hotkey threads.
 pub struct Engine {
@@ -34,28 +111,33 @@ pub struct Engine {
 }
 
 struct Shared {
-    config: Arc<Mutex<Config>>,
+    engine_cfg: ArcSwap<EngineConfig>,
+    cfg_version: AtomicU64,
     mouse: Arc<PhysicalMouseState>,
     active: AtomicBool,
     paused_for_bind: AtomicBool,
     shutdown: AtomicBool,
     limit_reached: AtomicBool,
     clicks: AtomicU64,
+    actual_cps_bits: AtomicU64,
     wait_lock: Mutex<()>,
     wait_cv: Condvar,
     wake_ui: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Engine {
-    pub fn new(config: Arc<Mutex<Config>>, mouse: Arc<PhysicalMouseState>) -> Self {
+    pub fn new(initial_config: &Config, mouse: Arc<PhysicalMouseState>) -> Self {
+        let snapshot = Arc::new(EngineConfig::from_config(initial_config));
         let shared = Arc::new(Shared {
-            config,
+            engine_cfg: ArcSwap::new(snapshot),
+            cfg_version: AtomicU64::new(1),
             mouse,
             active: AtomicBool::new(false),
             paused_for_bind: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             limit_reached: AtomicBool::new(false),
             clicks: AtomicU64::new(0),
+            actual_cps_bits: AtomicU64::new(0.0f64.to_bits()),
             wait_lock: Mutex::new(()),
             wait_cv: Condvar::new(),
             wake_ui: Mutex::new(None),
@@ -82,6 +164,13 @@ impl Engine {
         }
     }
 
+    /// Publishes an updated configuration snapshot lock-free to the engine threads.
+    pub fn update_config(&self, config: &Config) {
+        let next = Arc::new(EngineConfig::from_config(config));
+        self.shared.engine_cfg.store(next);
+        self.shared.cfg_version.fetch_add(1, Ordering::Release);
+    }
+
     pub fn set_active(&self, active: bool) {
         if active {
             self.shared.activate();
@@ -106,6 +195,10 @@ impl Engine {
         self.shared.clicks.load(Ordering::Relaxed)
     }
 
+    pub fn actual_cps(&self) -> f64 {
+        f64::from_bits(self.shared.actual_cps_bits.load(Ordering::Relaxed))
+    }
+
     pub fn click_limit_reached(&self) -> bool {
         self.shared.limit_reached.load(Ordering::Acquire)
     }
@@ -119,19 +212,15 @@ impl Engine {
     }
 
     /// Registers a lightweight callback invoked when engine active/limit state
-    /// changes from a background thread so the UI can repaint on demand.
+    /// changes from a background thread so the UI/tray can refresh on demand.
     pub fn set_wake_callback(&self, callback: Arc<dyn Fn() + Send + Sync>) {
         if let Ok(mut slot) = self.shared.wake_ui.lock() {
             *slot = Some(callback);
         }
     }
-}
 
-impl Drop for Engine {
-    fn drop(&mut self) {
-        // Hold the wait mutex while changing the predicate and notifying. This
-        // prevents a lost wakeup if the worker is between checking `active` and
-        // entering `Condvar::wait`.
+    /// Signals all engine threads to stop and joins them cleanly.
+    pub fn shutdown(&mut self) {
         {
             let _guard = self
                 .shared
@@ -152,19 +241,17 @@ impl Drop for Engine {
     }
 }
 
-impl Shared {
-    fn config_snapshot(&self) -> Config {
-        let mut config = self
-            .config
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        config.sanitize();
-        config
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.shutdown();
     }
+}
 
+impl Shared {
     fn activate(&self) {
         self.clicks.store(0, Ordering::Relaxed);
+        self.actual_cps_bits
+            .store(0.0f64.to_bits(), Ordering::Relaxed);
         self.limit_reached.store(false, Ordering::Release);
 
         {
@@ -187,6 +274,8 @@ impl Shared {
             self.active.store(false, Ordering::Release);
             self.wait_cv.notify_all();
         }
+        self.actual_cps_bits
+            .store(0.0f64.to_bits(), Ordering::Relaxed);
         self.notify_ui();
     }
 
@@ -204,7 +293,30 @@ impl Shared {
     }
 }
 
+struct TimePeriodGuard;
+
+impl TimePeriodGuard {
+    fn acquire() -> Self {
+        unsafe {
+            let _ = timeBeginPeriod(1);
+        }
+        Self
+    }
+}
+
+impl Drop for TimePeriodGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = timeEndPeriod(1);
+        }
+    }
+}
+
 fn worker_loop(shared: Arc<Shared>) {
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
+
     loop {
         {
             let mut guard = shared
@@ -231,8 +343,10 @@ fn worker_loop(shared: Arc<Shared>) {
 
 fn hotkey_loop(shared: Arc<Shared>) {
     let mut was_down = false;
-    let mut last_vk: Option<u16> = None;
+    let mut last_vk: u16 = 0;
     let mut was_paused = false;
+    let mut cached_ver = 0u64;
+    let mut config = **shared.engine_cfg.load();
 
     while !shared.shutdown.load(Ordering::Acquire) {
         if shared.paused_for_bind.load(Ordering::Acquire) {
@@ -241,9 +355,14 @@ fn hotkey_loop(shared: Arc<Shared>) {
             continue;
         }
 
-        let config = shared.config_snapshot();
-        let vk = config.hotkey.map(|hk| hk.0);
-        let down = vk.is_some_and(|code| is_hotkey_down(code, &shared.mouse));
+        let ver = shared.cfg_version.load(Ordering::Acquire);
+        if ver != cached_ver {
+            config = **shared.engine_cfg.load();
+            cached_ver = ver;
+        }
+
+        let vk = config.hotkey_vk;
+        let down = vk != 0 && is_hotkey_down(vk, &shared.mouse);
 
         // Avoid a false rising edge when the user changes or finishes capturing a bind.
         if vk != last_vk || was_paused {
@@ -252,7 +371,7 @@ fn hotkey_loop(shared: Arc<Shared>) {
             was_paused = false;
         }
 
-        if vk.is_some() {
+        if vk != 0 {
             match config.mode {
                 ClickMode::Toggle => {
                     if down && !was_down {
@@ -283,7 +402,7 @@ fn hotkey_loop(shared: Arc<Shared>) {
         }
 
         was_down = down;
-        let sleep_ms = if vk.is_none() && !shared.active.load(Ordering::Acquire) {
+        let sleep_ms = if vk == 0 && !shared.active.load(Ordering::Acquire) {
             50
         } else {
             10
@@ -293,55 +412,153 @@ fn hotkey_loop(shared: Arc<Shared>) {
 }
 
 fn run_click_session(shared: &Shared) {
+    let _timer_guard = TimePeriodGuard::acquire();
     let mut rng = rand::rng();
 
-    while shared.active.load(Ordering::Acquire) && !shared.shutdown.load(Ordering::Acquire) {
-        let config = shared.config_snapshot();
+    let mut cached_ver = shared.cfg_version.load(Ordering::Acquire);
+    let mut cfg = **shared.engine_cfg.load();
+    let mut prepared = PreparedInputs::new(cfg.button);
 
-        if shared.paused_for_bind.load(Ordering::Acquire)
-            || (config.disable_in_own_window && own_window_is_foreground())
-        {
-            if !sleep_interruptible(shared, Duration::from_millis(10)) {
-                break;
+    let mut session_start = Instant::now();
+    let mut next_deadline = Instant::now();
+    let mut last_fg_check = Instant::now() - Duration::from_secs(1);
+    let mut in_own_window = false;
+
+    let mut rate_window_start = Instant::now();
+    let mut rate_window_clicks = 0u64;
+    let mut uncapped_tick = 0u32;
+
+    while shared.active.load(Ordering::Acquire) && !shared.shutdown.load(Ordering::Acquire) {
+        let ver = shared.cfg_version.load(Ordering::Acquire);
+        if ver != cached_ver {
+            let prev_button = cfg.button;
+            cfg = **shared.engine_cfg.load();
+            cached_ver = ver;
+            if cfg.button != prev_button {
+                prepared = PreparedInputs::new(cfg.button);
             }
+        }
+
+        if cfg.disable_in_own_window {
+            if last_fg_check.elapsed() >= Duration::from_millis(25) {
+                in_own_window = own_window_is_foreground();
+                last_fg_check = Instant::now();
+            }
+        } else {
+            in_own_window = false;
+        }
+
+        if shared.paused_for_bind.load(Ordering::Acquire) || in_own_window {
+            shared
+                .actual_cps_bits
+                .store(0.0f64.to_bits(), Ordering::Relaxed);
+            thread::sleep(Duration::from_millis(10));
+            // Reset ramp & pacing anchors when resuming from UI pause.
+            session_start = Instant::now();
+            next_deadline = Instant::now();
+            rate_window_start = Instant::now();
+            rate_window_clicks = 0;
+            last_fg_check = Instant::now() - Duration::from_secs(1);
             continue;
         }
 
-        if limit_reached(&config, shared) {
+        if limit_reached(&cfg, shared) {
             shared.stop_due_to_limit();
             break;
         }
 
-        if config.turbo_enabled {
-            run_turbo_session(shared);
+        // Uncapped maximum speed path
+        if cfg.uncapped {
+            prepared.send_pair();
+            record_click(shared, &mut rate_window_start, &mut rate_window_clicks);
+
+            uncapped_tick = uncapped_tick.wrapping_add(1);
+            if uncapped_tick & 15 == 0 {
+                // Brief periodic yield keeps Windows input pump and cursor responsive.
+                spin_sleep_micros(shared, 40);
+            } else {
+                std::hint::spin_loop();
+            }
             continue;
         }
 
-        if config.spike_enabled && rng.random_bool(config.spike_chance.clamp(0.0, 1.0)) {
-            let pause_ms = uniform(&mut rng, config.spike_min_ms, config.spike_max_ms).max(0.0);
-            if !sleep_interruptible(shared, Duration::from_secs_f64(pause_ms / 1000.0)) {
+        // Fast "Hard CPS" path: zero RNG / humanization overhead when Jitter, Ramp, Burst, Spike are off.
+        if cfg.is_hard_fast_path() {
+            if !wait_until_hybrid(shared, next_deadline) {
                 break;
             }
+
+            let target_cps = cfg.cps.clamp(MIN_CPS, MAX_CPS);
+            let interval = Duration::from_secs_f64(1.0 / target_cps);
+
+            if !cfg.duty_enabled {
+                prepared.send_pair();
+            } else {
+                let duty = if (cfg.duty_max - cfg.duty_min).abs() <= 1e-6 {
+                    cfg.duty_min
+                } else {
+                    uniform(&mut rng, cfg.duty_min, cfg.duty_max)
+                }
+                .clamp(0.01, 0.95);
+                let hold = interval.mul_f64(duty);
+
+                let mut guard = FastButtonGuard::press(&prepared);
+                let held = wait_until_hybrid(shared, Instant::now() + hold);
+                guard.release();
+                if !held {
+                    break;
+                }
+            }
+
+            record_click(shared, &mut rate_window_start, &mut rate_window_clicks);
+
+            if limit_reached(&cfg, shared) {
+                shared.stop_due_to_limit();
+                break;
+            }
+
+            next_deadline += interval;
+            let now = Instant::now();
+            if now > next_deadline + Duration::from_millis(40) {
+                next_deadline = now;
+            }
+            continue;
         }
 
-        // Measure the click cycle after any human-like spike pause so the
-        // hesitation is not absorbed into the normal inter-click interval.
-        let cycle_start = Instant::now();
-        let cps = sample_cps(&config, &mut rng);
-        let interval = Duration::from_secs_f64(1.0 / cps);
+        // Modified CPS path: supports independent Jitter, Smooth Ramp, Duty Cycle, Burst, and Spike pauses.
+        if !wait_until_hybrid(shared, next_deadline) {
+            break;
+        }
 
-        let duty = uniform(&mut rng, config.duty_min, config.duty_max).clamp(0.01, 0.95);
-        let press = interval
-            .mul_f64(duty)
-            .max(Duration::from_millis(1))
-            .min(interval);
+        if cfg.spike_enabled && rng.random_bool(cfg.spike_chance.clamp(0.0, 1.0)) {
+            let pause_ms = uniform(&mut rng, cfg.spike_min_ms, cfg.spike_max_ms).max(0.0);
+            if pause_ms > 0.0
+                && !wait_until_hybrid(shared, Instant::now() + Duration::from_secs_f64(pause_ms / 1000.0))
+            {
+                break;
+            }
+            next_deadline = Instant::now();
+        }
 
-        let burst = if config.burst_enabled {
-            config.burst_clicks.clamp(1, 10)
+        let base_cps = if cfg.ramp_enabled {
+            compute_ramped_cps(&cfg, session_start.elapsed())
+        } else {
+            cfg.cps.clamp(MIN_CPS, MAX_CPS)
+        };
+
+        let effective_cps = if cfg.jitter_enabled {
+            sample_jitter_cps(&cfg, base_cps, &mut rng)
+        } else {
+            base_cps
+        };
+
+        let interval = Duration::from_secs_f64(1.0 / effective_cps.clamp(MIN_CPS, MAX_CPS));
+        let burst = if cfg.burst_enabled {
+            cfg.burst_clicks.clamp(1, 10)
         } else {
             1
         };
-        let burst_gap = Duration::from_secs_f64(config.burst_gap_ms.max(0.0) / 1000.0);
+        let burst_gap = Duration::from_secs_f64(cfg.burst_gap_ms.max(0.0) / 1000.0);
 
         let mut interrupted = false;
 
@@ -351,24 +568,32 @@ fn run_click_session(shared: &Shared) {
                 break;
             }
 
-            if limit_reached(&config, shared) {
+            if limit_reached(&cfg, shared) {
                 shared.stop_due_to_limit();
                 interrupted = true;
                 break;
             }
 
-            let mut guard = ButtonGuard::press(config.button);
-            let held = sleep_interruptible(shared, press);
-            guard.release();
-
-            if !held {
-                interrupted = true;
-                break;
+            if cfg.duty_enabled {
+                let duty = uniform(&mut rng, cfg.duty_min, cfg.duty_max).clamp(0.01, 0.95);
+                let hold = interval.mul_f64(duty);
+                let mut guard = FastButtonGuard::press(&prepared);
+                let held = wait_until_hybrid(shared, Instant::now() + hold);
+                guard.release();
+                if !held {
+                    interrupted = true;
+                    break;
+                }
+            } else {
+                prepared.send_pair();
             }
 
-            shared.clicks.fetch_add(1, Ordering::Relaxed);
+            record_click(shared, &mut rate_window_start, &mut rate_window_clicks);
 
-            if index + 1 < burst && !sleep_interruptible(shared, burst_gap) {
+            if index + 1 < burst
+                && !burst_gap.is_zero()
+                && !wait_until_hybrid(shared, Instant::now() + burst_gap)
+            {
                 interrupted = true;
                 break;
             }
@@ -378,110 +603,89 @@ fn run_click_session(shared: &Shared) {
             break;
         }
 
-        if limit_reached(&config, shared) {
+        if limit_reached(&cfg, shared) {
             shared.stop_due_to_limit();
             break;
         }
 
-        let elapsed = cycle_start.elapsed();
-        if elapsed < interval && !sleep_interruptible(shared, interval - elapsed) {
-            break;
+        next_deadline += interval;
+        let now = Instant::now();
+        if now > next_deadline + Duration::from_millis(40) {
+            next_deadline = now;
         }
+    }
+
+    shared
+        .actual_cps_bits
+        .store(0.0f64.to_bits(), Ordering::Relaxed);
+}
+
+#[inline]
+fn record_click(shared: &Shared, window_start: &mut Instant, window_clicks: &mut u64) {
+    shared.clicks.fetch_add(1, Ordering::Relaxed);
+    *window_clicks += 1;
+
+    let elapsed = window_start.elapsed();
+    if elapsed >= Duration::from_millis(200)
+        || (*window_clicks >= 4 && elapsed >= Duration::from_millis(50))
+    {
+        let rate = (*window_clicks as f64) / elapsed.as_secs_f64();
+        shared
+            .actual_cps_bits
+            .store(rate.to_bits(), Ordering::Relaxed);
+        *window_start = Instant::now();
+        *window_clicks = 0;
     }
 }
 
-fn run_turbo_session(shared: &Shared) {
-    let mut config = shared.config_snapshot();
-    let mut tick: u32 = 0;
-
-    while shared.active.load(Ordering::Acquire) && !shared.shutdown.load(Ordering::Acquire) {
-        if tick.is_multiple_of(16) {
-            config = shared.config_snapshot();
-            if !config.turbo_enabled {
-                break;
-            }
-            if shared.paused_for_bind.load(Ordering::Acquire)
-                || (config.disable_in_own_window && own_window_is_foreground())
-            {
-                if !sleep_interruptible(shared, Duration::from_millis(10)) {
-                    break;
-                }
-                continue;
-            }
-        }
-        tick = tick.wrapping_add(1);
-
-        if limit_reached(&config, shared) {
-            shared.stop_due_to_limit();
-            break;
-        }
-
-        if config.turbo_uncapped {
-            send_click_pair(config.button);
-            shared.clicks.fetch_add(1, Ordering::Relaxed);
-            // Brief sub-100us yield keeps the Windows input pump and cursor responsive.
-            spin_sleep::sleep(Duration::from_micros(60));
-            continue;
-        }
-
-        let cycle_start = Instant::now();
-        let interval = Duration::from_secs_f64(1.0 / config.turbo_cps.clamp(100.0, 5000.0));
-
-        if interval >= Duration::from_millis(4) {
-            let mut guard = ButtonGuard::press(config.button);
-            let hold = interval.mul_f64(0.25).min(Duration::from_millis(2));
-            let held = sleep_interruptible(shared, hold);
-            guard.release();
-            if !held {
-                break;
-            }
-        } else {
-            send_click_pair(config.button);
-        }
-
-        shared.clicks.fetch_add(1, Ordering::Relaxed);
-
-        let elapsed = cycle_start.elapsed();
-        if elapsed < interval {
-            let rem = interval - elapsed;
-            if rem > Duration::from_millis(40) {
-                if !sleep_interruptible(shared, rem) {
-                    break;
-                }
-            } else {
-                spin_sleep::sleep(rem);
-            }
-        }
-    }
+#[inline]
+fn limit_reached(cfg: &EngineConfig, shared: &Shared) -> bool {
+    cfg.click_limit > 0 && shared.clicks.load(Ordering::Relaxed) >= cfg.click_limit
 }
 
-fn limit_reached(config: &Config, shared: &Shared) -> bool {
-    config.click_limit > 0 && shared.clicks.load(Ordering::Relaxed) >= config.click_limit
+fn compute_ramped_cps(cfg: &EngineConfig, elapsed: Duration) -> f64 {
+    let target = cfg.cps.clamp(MIN_CPS, MAX_CPS);
+    let start = cfg.ramp_start_cps.clamp(MIN_CPS, MAX_CPS);
+    let duration_secs = (cfg.ramp_duration_ms / 1000.0).max(0.05);
+    let t = (elapsed.as_secs_f64() / duration_secs).clamp(0.0, 1.0);
+    let factor = match cfg.ramp_curve {
+        RampCurve::Linear => t,
+        RampCurve::EaseOut => 1.0 - (1.0 - t) * (1.0 - t),
+    };
+    (start + (target - start) * factor).clamp(MIN_CPS, MAX_CPS)
 }
 
-fn sample_cps<R: Rng + ?Sized>(config: &Config, rng: &mut R) -> f64 {
-    let base = config.cps.clamp(1.0, 100.0);
-
-    if !config.jitter_enabled {
-        return base;
-    }
-
-    let low = config
+fn sample_jitter_cps<R: Rng + ?Sized>(cfg: &EngineConfig, base_cps: f64, rng: &mut R) -> f64 {
+    let min_c = cfg
         .jitter_min_cps
-        .min(config.jitter_max_cps)
-        .clamp(1.0, 100.0);
-    let high = config
+        .min(cfg.jitter_max_cps)
+        .clamp(MIN_CPS, MAX_CPS);
+    let max_c = cfg
         .jitter_max_cps
-        .max(config.jitter_min_cps)
-        .clamp(low, 100.0);
-    let mean = base.clamp(low, high);
-    let sigma = ((high - low) / 6.0).max(0.01);
+        .max(cfg.jitter_min_cps)
+        .clamp(min_c, MAX_CPS);
 
+    let (low, high, mean) = if cfg.ramp_enabled {
+        let target = cfg.cps.clamp(MIN_CPS, MAX_CPS);
+        let ratio = base_cps / target;
+        let l = (min_c * ratio).clamp(MIN_CPS, MAX_CPS);
+        let h = (max_c * ratio).clamp(l, MAX_CPS);
+        (l, h, base_cps.clamp(l, h))
+    } else {
+        (min_c, max_c, base_cps.clamp(min_c, max_c))
+    };
+
+    if (high - low) <= 0.01 {
+        return mean;
+    }
+
+    let sigma = ((high - low) / 6.0).max(0.01);
     Normal::new(mean, sigma)
         .map(|normal| normal.sample(rng).clamp(low, high))
-        .unwrap_or(base)
+        .unwrap_or(mean)
 }
 
+#[inline]
 fn uniform<R: Rng + ?Sized>(rng: &mut R, first: f64, second: f64) -> f64 {
     let (low, high) = if first <= second {
         (first, second)
@@ -496,24 +700,54 @@ fn uniform<R: Rng + ?Sized>(rng: &mut R, first: f64, second: f64) -> f64 {
     }
 }
 
-fn sleep_interruptible(shared: &Shared, duration: Duration) -> bool {
-    // Long sleeps are split into reasonably sized chunks so a stop request is
-    // noticed quickly. Each chunk itself uses spin_sleep for precision, but
-    // only the final sub-millisecond part of a chunk is actually spun on.
-    const MAX_CHUNK: Duration = Duration::from_millis(50);
-
-    let started = Instant::now();
-
-    while started.elapsed() < duration {
+/// Hybrid waiter: uses `thread::sleep` in <=25 ms chunks until within ~2 ms of
+/// `deadline` (backed by `timeBeginPeriod(1)`), then finishes with `spin_loop()`.
+fn wait_until_hybrid(shared: &Shared, deadline: Instant) -> bool {
+    loop {
         if !shared.active.load(Ordering::Acquire) || shared.shutdown.load(Ordering::Acquire) {
             return false;
         }
 
-        let remaining = duration.saturating_sub(started.elapsed());
-        spin_sleep::sleep(remaining.min(MAX_CHUNK));
-    }
+        let now = Instant::now();
+        if now >= deadline {
+            return true;
+        }
 
-    shared.active.load(Ordering::Acquire) && !shared.shutdown.load(Ordering::Acquire)
+        let remaining = deadline.duration_since(now);
+        if remaining > Duration::from_millis(2) {
+            let coarse = (remaining - Duration::from_millis(2)).min(Duration::from_millis(25));
+            thread::sleep(coarse);
+        } else {
+            let mut spins = 0u32;
+            while Instant::now() < deadline {
+                if (spins & 63) == 0
+                    && (!shared.active.load(Ordering::Acquire)
+                        || shared.shutdown.load(Ordering::Acquire))
+                {
+                    return false;
+                }
+                std::hint::spin_loop();
+                spins = spins.wrapping_add(1);
+            }
+            return shared.active.load(Ordering::Acquire)
+                && !shared.shutdown.load(Ordering::Acquire);
+        }
+    }
+}
+
+#[inline]
+fn spin_sleep_micros(shared: &Shared, micros: u64) {
+    let deadline = Instant::now() + Duration::from_micros(micros);
+    let mut spins = 0u32;
+    while Instant::now() < deadline {
+        if (spins & 63) == 0
+            && (!shared.active.load(Ordering::Acquire) || shared.shutdown.load(Ordering::Acquire))
+        {
+            break;
+        }
+        std::hint::spin_loop();
+        spins = spins.wrapping_add(1);
+    }
 }
 
 fn is_hotkey_down(vk: u16, mouse: &PhysicalMouseState) -> bool {
@@ -543,42 +777,65 @@ fn own_window_is_foreground() -> bool {
     }
 }
 
-struct ButtonGuard {
-    button: ClickButton,
+#[derive(Clone, Copy)]
+struct PreparedInputs {
+    down: [INPUT; 1],
+    up: [INPUT; 1],
+    pair: [INPUT; 2],
+}
+
+impl PreparedInputs {
+    fn new(button: ClickButton) -> Self {
+        let down_in = make_mouse_input(button, true);
+        let up_in = make_mouse_input(button, false);
+        Self {
+            down: [down_in],
+            up: [up_in],
+            pair: [down_in, up_in],
+        }
+    }
+
+    #[inline]
+    fn send_down(&self) {
+        let _ = unsafe { SendInput(&self.down, INPUT_SIZE) };
+    }
+
+    #[inline]
+    fn send_up(&self) {
+        let _ = unsafe { SendInput(&self.up, INPUT_SIZE) };
+    }
+
+    #[inline]
+    fn send_pair(&self) {
+        let _ = unsafe { SendInput(&self.pair, INPUT_SIZE) };
+    }
+}
+
+struct FastButtonGuard<'a> {
+    inputs: &'a PreparedInputs,
     down: bool,
 }
 
-impl ButtonGuard {
-    fn press(button: ClickButton) -> Self {
-        send_button(button, true);
-        Self { button, down: true }
+impl<'a> FastButtonGuard<'a> {
+    #[inline]
+    fn press(inputs: &'a PreparedInputs) -> Self {
+        inputs.send_down();
+        Self { inputs, down: true }
     }
 
+    #[inline]
     fn release(&mut self) {
         if self.down {
-            send_button(self.button, false);
+            self.inputs.send_up();
             self.down = false;
         }
     }
 }
 
-impl Drop for ButtonGuard {
+impl Drop for FastButtonGuard<'_> {
     fn drop(&mut self) {
         self.release();
     }
-}
-
-fn send_button(button: ClickButton, down: bool) {
-    let input = make_mouse_input(button, down);
-    let _ = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
-}
-
-fn send_click_pair(button: ClickButton) {
-    let inputs = [
-        make_mouse_input(button, true),
-        make_mouse_input(button, false),
-    ];
-    let _ = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
 }
 
 fn make_mouse_input(button: ClickButton, down: bool) -> INPUT {

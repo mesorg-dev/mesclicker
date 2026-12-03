@@ -13,6 +13,8 @@ mod i18n;
 #[cfg(windows)]
 mod overlay;
 #[cfg(windows)]
+mod tray;
+#[cfg(windows)]
 mod ui;
 
 #[cfg(windows)]
@@ -67,17 +69,22 @@ fn main() -> eframe::Result {
         config::Config::load_or_default()
     };
 
-    let config = Arc::new(Mutex::new(initial_config));
+    let start_hidden = initial_config.start_minimized_to_tray && screenshot_dir.is_none();
     let cps = cps::CpsCounter::new();
-    let engine = engine::Engine::new(Arc::clone(&config), cps.mouse_state());
+    let engine = engine::Engine::new(&initial_config, cps.mouse_state());
+    let config = Arc::new(Mutex::new(initial_config));
     let screenshot_failed = Arc::new(AtomicBool::new(false));
     let failed_flag = Arc::clone(&screenshot_failed);
 
     let mut viewport = eframe::egui::ViewportBuilder::default()
-        .with_inner_size([520.0, 420.0])
-        .with_resizable(false)
+        .with_inner_size([540.0, 620.0])
+        .with_min_inner_size([500.0, 460.0])
+        .with_resizable(true)
         .with_decorations(false)
-        .with_transparent(true);
+        .with_transparent(false);
+    if start_hidden {
+        viewport = viewport.with_visible(false);
+    }
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(icon);
     }

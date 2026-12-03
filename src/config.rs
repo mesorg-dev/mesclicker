@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 const APP_NAME: &str = "MesClicker";
 const CONFIG_FILE: &str = "mesclicker.json";
 
+pub const MIN_CPS: f64 = 1.0;
+pub const MAX_CPS: f64 = 50_000.0;
+
 /// Windows Virtual-Key code wrapper serialized directly as a `u16` in JSON.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -56,6 +59,14 @@ pub enum ClickMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+pub enum RampCurve {
+    #[default]
+    Linear,
+    EaseOut,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum OverlayDisplay {
     #[default]
     Both,
@@ -68,14 +79,20 @@ pub enum OverlayDisplay {
 pub struct OverlayConfig {
     pub enabled: bool,
     pub locked: bool,
+    pub auto_size: bool,
+    pub width: f32,
+    pub height: f32,
     pub font_size: f32,
     pub bg_opacity: f32,
+    pub opacity: f32,
     pub show_border: bool,
     pub highlight_on_active: bool,
     pub display: OverlayDisplay,
     pub text_format: String,
     pub text_color: [u8; 3],
     pub pos: [f32; 2],
+    pub background_path: Option<PathBuf>,
+    pub background_dimming: f32,
 }
 
 impl Default for OverlayConfig {
@@ -83,22 +100,32 @@ impl Default for OverlayConfig {
         Self {
             enabled: false,
             locked: true,
+            auto_size: true,
+            width: 140.0,
+            height: 40.0,
             font_size: 16.0,
             bg_opacity: 0.72,
+            opacity: 1.0,
             show_border: true,
             highlight_on_active: true,
             display: OverlayDisplay::Both,
             text_format: "{left} | {right}".to_owned(),
             text_color: [236, 238, 242],
             pos: [24.0, 24.0],
+            background_path: None,
+            background_dimming: 0.40,
         }
     }
 }
 
 impl OverlayConfig {
     pub fn sanitize(&mut self) {
-        self.font_size = clamp_finite_f32(self.font_size, 10.0, 36.0, 16.0);
+        self.width = clamp_finite_f32(self.width, 60.0, 800.0, 140.0);
+        self.height = clamp_finite_f32(self.height, 24.0, 400.0, 40.0);
+        self.font_size = clamp_finite_f32(self.font_size, 10.0, 48.0, 16.0);
         self.bg_opacity = clamp_finite_f32(self.bg_opacity, 0.0, 1.0, 0.72);
+        self.opacity = clamp_finite_f32(self.opacity, 0.10, 1.0, 1.0);
+        self.background_dimming = clamp_finite_f32(self.background_dimming, 0.0, 0.95, 0.40);
         if self.text_format.trim().is_empty() {
             self.text_format = "{left} | {right}".to_owned();
         }
@@ -167,6 +194,11 @@ pub struct ClickProfile {
     pub jitter_enabled: bool,
     pub jitter_min_cps: f64,
     pub jitter_max_cps: f64,
+    pub ramp_enabled: bool,
+    pub ramp_start_cps: f64,
+    pub ramp_duration_ms: f64,
+    pub ramp_curve: RampCurve,
+    pub duty_enabled: bool,
     pub duty_min: f64,
     pub duty_max: f64,
     pub button: ClickButton,
@@ -195,6 +227,11 @@ impl Default for ClickProfile {
             jitter_enabled: true,
             jitter_min_cps: 8.0,
             jitter_max_cps: 12.0,
+            ramp_enabled: false,
+            ramp_start_cps: 4.0,
+            ramp_duration_ms: 1500.0,
+            ramp_curve: RampCurve::Linear,
+            duty_enabled: true,
             duty_min: 0.30,
             duty_max: 0.45,
             button: ClickButton::Left,
@@ -216,19 +253,29 @@ impl Default for ClickProfile {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// Base clicks per second (1..=100).
+    /// Target clicks per second (1..=50_000).
     pub cps: f64,
 
-    /// Ultra-high CPS mode (100..=5000 or uncapped).
+    /// Legacy field kept for backwards-compatible config loading.
     pub turbo_enabled: bool,
     pub turbo_cps: f64,
+    /// Max / Uncapped CPS mode (no rate limit).
     pub turbo_uncapped: bool,
 
-    /// Enables normally-distributed CPS jitter.
+    /// Enables normally-distributed CPS jitter between `jitter_min_cps` and `jitter_max_cps`.
     pub jitter_enabled: bool,
     pub jitter_min_cps: f64,
     pub jitter_max_cps: f64,
 
+    /// Smoothly ramps CPS from `ramp_start_cps` to `cps` over `ramp_duration_ms`.
+    pub ramp_enabled: bool,
+    pub ramp_start_cps: f64,
+    pub ramp_duration_ms: f64,
+    pub ramp_curve: RampCurve,
+
+    /// Enables artificial hold duration (`duty_min`..=`duty_max`).
+    /// When disabled, sends Down -> Up as fast as possible.
+    pub duty_enabled: bool,
     /// Fraction of the click interval spent with the button held down.
     pub duty_min: f64,
     pub duty_max: f64,
@@ -260,13 +307,19 @@ pub struct Config {
     /// Do not click while the MesClicker window itself is focused.
     pub disable_in_own_window: bool,
 
+    /// Minimize to system tray instead of exiting when clicking the close button (X).
+    pub minimize_to_tray_on_close: bool,
+
+    /// Start the application hidden in the system tray.
+    pub start_minimized_to_tray: bool,
+
     /// Background image or GIF selected in the UI.
     pub background_path: Option<PathBuf>,
 
     /// Darkening overlay opacity over the background image (0.0..=0.95).
     pub background_dimming: f32,
 
-    /// Card/panel surface opacity (0.25..=1.0).
+    /// Card/panel surface opacity (0.45..=1.0).
     pub panel_opacity: f32,
 
     /// Restrained UI accent color (sRGB).
@@ -278,7 +331,7 @@ pub struct Config {
     /// Last selected preset name, if any.
     pub active_profile: Option<String>,
 
-    /// Settings for the upcoming CPS overlay window.
+    /// Settings for the CPS overlay window.
     pub overlay: OverlayConfig,
 
     /// Interface language.
@@ -295,6 +348,11 @@ impl Default for Config {
             jitter_enabled: true,
             jitter_min_cps: 8.0,
             jitter_max_cps: 12.0,
+            ramp_enabled: false,
+            ramp_start_cps: 4.0,
+            ramp_duration_ms: 1500.0,
+            ramp_curve: RampCurve::Linear,
+            duty_enabled: true,
             duty_min: 0.30,
             duty_max: 0.45,
             button: ClickButton::Left,
@@ -310,9 +368,11 @@ impl Default for Config {
             spike_max_ms: 180.0,
             click_limit: 0,
             disable_in_own_window: true,
+            minimize_to_tray_on_close: true,
+            start_minimized_to_tray: false,
             background_path: None,
-            background_dimming: 0.55,
-            panel_opacity: 0.86,
+            background_dimming: 0.60,
+            panel_opacity: 0.94,
             accent_color: [130, 175, 218],
             profiles: vec![ClickProfile::default()],
             active_profile: Some("Default".to_owned()),
@@ -330,6 +390,8 @@ impl Config {
             jitter_enabled: true,
             jitter_min_cps: 12.0,
             jitter_max_cps: 16.0,
+            ramp_enabled: false,
+            duty_enabled: true,
             duty_min: 0.32,
             duty_max: 0.44,
             button: ClickButton::Left,
@@ -340,9 +402,11 @@ impl Config {
             spike_enabled: true,
             click_limit: 0,
             disable_in_own_window: true,
+            minimize_to_tray_on_close: false,
+            start_minimized_to_tray: false,
             background_path: None,
-            background_dimming: 0.55,
-            panel_opacity: 0.88,
+            background_dimming: 0.60,
+            panel_opacity: 0.94,
             accent_color: [130, 175, 218],
             overlay: OverlayConfig {
                 enabled: true,
@@ -355,11 +419,26 @@ impl Config {
                 text_format: "{left} | {right}".to_owned(),
                 text_color: [236, 238, 242],
                 pos: [24.0, 24.0],
+                ..OverlayConfig::default()
             },
             ..Default::default()
         };
         cfg.sanitize();
         cfg
+    }
+
+    /// Returns `true` when jitter and smooth ramp are disabled (fast deterministic CPS).
+    pub fn is_hard_mode(&self) -> bool {
+        !self.jitter_enabled && !self.ramp_enabled && !self.burst_enabled && !self.spike_enabled
+    }
+
+    /// Disables all randomization, ramp, burst, spike, and artificial hold delays.
+    pub fn enable_hard_mode(&mut self) {
+        self.jitter_enabled = false;
+        self.ramp_enabled = false;
+        self.burst_enabled = false;
+        self.spike_enabled = false;
+        self.duty_enabled = false;
     }
 
     /// Loads the first available config file, falling back to defaults.
@@ -382,8 +461,18 @@ impl Config {
             }
 
             let data = fs::read_to_string(&path)?;
-            let mut config: Self = serde_json::from_str(&data)
+            let mut config: Self = serde_json::from_str(data.trim_start_matches('\u{FEFF}'))
                 .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+            if config.turbo_enabled {
+                config.cps = config.turbo_cps.max(config.cps);
+                config.turbo_enabled = false;
+            }
+            for profile in &mut config.profiles {
+                if profile.turbo_enabled {
+                    profile.cps = profile.turbo_cps.max(profile.cps);
+                    profile.turbo_enabled = false;
+                }
+            }
             config.sanitize();
             return Ok(Some(config));
         }
@@ -421,6 +510,8 @@ impl Config {
             &mut self.turbo_cps,
             &mut self.jitter_min_cps,
             &mut self.jitter_max_cps,
+            &mut self.ramp_start_cps,
+            &mut self.ramp_duration_ms,
             &mut self.duty_min,
             &mut self.duty_max,
             &mut self.burst_clicks,
@@ -431,8 +522,8 @@ impl Config {
             &mut self.hotkey,
         );
 
-        self.background_dimming = clamp_finite_f32(self.background_dimming, 0.0, 0.95, 0.55);
-        self.panel_opacity = clamp_finite_f32(self.panel_opacity, 0.25, 1.0, 0.86);
+        self.background_dimming = clamp_finite_f32(self.background_dimming, 0.0, 0.95, 0.60);
+        self.panel_opacity = clamp_finite_f32(self.panel_opacity, 0.45, 1.0, 0.94);
         self.overlay.sanitize();
 
         for profile in &mut self.profiles {
@@ -441,6 +532,8 @@ impl Config {
                 &mut profile.turbo_cps,
                 &mut profile.jitter_min_cps,
                 &mut profile.jitter_max_cps,
+                &mut profile.ramp_start_cps,
+                &mut profile.ramp_duration_ms,
                 &mut profile.duty_min,
                 &mut profile.duty_max,
                 &mut profile.burst_clicks,
@@ -469,6 +562,11 @@ impl Config {
             jitter_enabled: self.jitter_enabled,
             jitter_min_cps: self.jitter_min_cps,
             jitter_max_cps: self.jitter_max_cps,
+            ramp_enabled: self.ramp_enabled,
+            ramp_start_cps: self.ramp_start_cps,
+            ramp_duration_ms: self.ramp_duration_ms,
+            ramp_curve: self.ramp_curve,
+            duty_enabled: self.duty_enabled,
             duty_min: self.duty_min,
             duty_max: self.duty_max,
             button: self.button,
@@ -503,13 +601,22 @@ impl Config {
             return false;
         };
 
-        self.cps = profile.cps;
-        self.turbo_enabled = profile.turbo_enabled;
+        self.cps = if profile.turbo_enabled {
+            profile.turbo_cps.max(profile.cps)
+        } else {
+            profile.cps
+        };
+        self.turbo_enabled = false;
         self.turbo_cps = profile.turbo_cps;
         self.turbo_uncapped = profile.turbo_uncapped;
         self.jitter_enabled = profile.jitter_enabled;
         self.jitter_min_cps = profile.jitter_min_cps;
         self.jitter_max_cps = profile.jitter_max_cps;
+        self.ramp_enabled = profile.ramp_enabled;
+        self.ramp_start_cps = profile.ramp_start_cps;
+        self.ramp_duration_ms = profile.ramp_duration_ms;
+        self.ramp_curve = profile.ramp_curve;
+        self.duty_enabled = profile.duty_enabled;
         self.duty_min = profile.duty_min;
         self.duty_max = profile.duty_max;
         self.button = profile.button;
@@ -581,6 +688,8 @@ fn sanitize_click_fields(
     turbo_cps: &mut f64,
     jitter_min_cps: &mut f64,
     jitter_max_cps: &mut f64,
+    ramp_start_cps: &mut f64,
+    ramp_duration_ms: &mut f64,
     duty_min: &mut f64,
     duty_max: &mut f64,
     burst_clicks: &mut u32,
@@ -590,14 +699,17 @@ fn sanitize_click_fields(
     spike_max_ms: &mut f64,
     hotkey: &mut Option<Hotkey>,
 ) {
-    *cps = clamp_finite(*cps, 1.0, 100.0, 10.0);
-    *turbo_cps = clamp_finite(*turbo_cps, 100.0, 5000.0, 500.0);
+    *cps = clamp_finite(*cps, MIN_CPS, MAX_CPS, 10.0);
+    *turbo_cps = clamp_finite(*turbo_cps, 100.0, MAX_CPS, 500.0);
 
-    *jitter_min_cps = clamp_finite(*jitter_min_cps, 1.0, 100.0, 8.0);
-    *jitter_max_cps = clamp_finite(*jitter_max_cps, 1.0, 100.0, 12.0);
+    *jitter_min_cps = clamp_finite(*jitter_min_cps, MIN_CPS, MAX_CPS, 8.0);
+    *jitter_max_cps = clamp_finite(*jitter_max_cps, MIN_CPS, MAX_CPS, 12.0);
     if *jitter_min_cps > *jitter_max_cps {
         std::mem::swap(jitter_min_cps, jitter_max_cps);
     }
+
+    *ramp_start_cps = clamp_finite(*ramp_start_cps, MIN_CPS, MAX_CPS, 4.0);
+    *ramp_duration_ms = clamp_finite(*ramp_duration_ms, 50.0, 60_000.0, 1500.0);
 
     *duty_min = clamp_finite(*duty_min, 0.01, 0.95, 0.30);
     *duty_max = clamp_finite(*duty_max, 0.01, 0.95, 0.45);
@@ -794,6 +906,8 @@ mod tests {
             turbo_cps: 99_999.0,
             jitter_min_cps: 25.0,
             jitter_max_cps: 5.0,
+            ramp_start_cps: 0.0,
+            ramp_duration_ms: 10.0,
             duty_min: 0.90,
             duty_max: 0.20,
             burst_clicks: 99,
@@ -807,10 +921,12 @@ mod tests {
 
         cfg.sanitize();
 
-        assert_eq!(cfg.cps, 100.0);
-        assert_eq!(cfg.turbo_cps, 5000.0);
+        assert_eq!(cfg.cps, 500.0);
+        assert_eq!(cfg.turbo_cps, MAX_CPS);
         assert_eq!(cfg.jitter_min_cps, 5.0);
         assert_eq!(cfg.jitter_max_cps, 25.0);
+        assert_eq!(cfg.ramp_start_cps, 1.0);
+        assert_eq!(cfg.ramp_duration_ms, 50.0);
         assert_eq!(cfg.duty_min, 0.20);
         assert_eq!(cfg.duty_max, 0.90);
         assert_eq!(cfg.burst_clicks, 10);
@@ -824,7 +940,13 @@ mod tests {
     #[test]
     fn json_roundtrip_preserves_config() {
         let mut cfg = Config::default();
-        cfg.cps = 18.5;
+        cfg.cps = 1250.5;
+        cfg.ramp_enabled = true;
+        cfg.ramp_start_cps = 10.0;
+        cfg.ramp_duration_ms = 2200.0;
+        cfg.duty_enabled = false;
+        cfg.minimize_to_tray_on_close = false;
+        cfg.start_minimized_to_tray = true;
         cfg.button = ClickButton::Right;
         cfg.mode = ClickMode::Hold;
         cfg.hotkey = Some(Hotkey(0x05));
@@ -836,7 +958,13 @@ mod tests {
         assert!(json.contains("\"hotkey_vk\": 5"));
         let parsed: Config = serde_json::from_str(&json).expect("deserialize config");
 
-        assert_eq!(parsed.cps, 18.5);
+        assert_eq!(parsed.cps, 1250.5);
+        assert!(parsed.ramp_enabled);
+        assert_eq!(parsed.ramp_start_cps, 10.0);
+        assert_eq!(parsed.ramp_duration_ms, 2200.0);
+        assert!(!parsed.duty_enabled);
+        assert!(!parsed.minimize_to_tray_on_close);
+        assert!(parsed.start_minimized_to_tray);
         assert_eq!(parsed.button, ClickButton::Right);
         assert_eq!(parsed.mode, ClickMode::Hold);
         assert_eq!(parsed.hotkey, Some(Hotkey(0x05)));
@@ -845,6 +973,23 @@ mod tests {
         assert_eq!(parsed.language, Language::Ru);
         assert_eq!(parsed.blocked_side_vk(), Some(0x05));
         assert_eq!(parsed.click_limit, 250);
+    }
+
+    #[test]
+    fn legacy_json_without_new_fields_loads_with_defaults() {
+        let legacy_json = r#"{
+            "cps": 18.0,
+            "jitter_enabled": false,
+            "hotkey_vk": 117
+        }"#;
+        let mut parsed: Config = serde_json::from_str(legacy_json).expect("deserialize legacy");
+        parsed.sanitize();
+        assert_eq!(parsed.cps, 18.0);
+        assert!(!parsed.jitter_enabled);
+        assert!(!parsed.ramp_enabled);
+        assert!(parsed.duty_enabled);
+        assert!(parsed.minimize_to_tray_on_close);
+        assert!(!parsed.start_minimized_to_tray);
     }
 
     #[test]

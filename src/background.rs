@@ -9,34 +9,31 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, ColorImage, Pos2, Rect, TextureHandle, TextureOptions};
+use eframe::egui::{
+    self, Color32, ColorImage, CornerRadius, Pos2, Rect, Shape, TextureHandle, TextureId,
+    TextureOptions, Vec2,
+};
+use eframe::epaint::RectShape;
 use image::codecs::gif::GifDecoder;
 use image::imageops::FilterType;
 use image::{AnimationDecoder, Delay, ImageFormat, ImageReader, RgbaImage};
 
-const STATIC_TARGET_W: u32 = 1040;
-const STATIC_TARGET_H: u32 = 840;
-const GIF_TARGET_W: u32 = 520;
-const GIF_TARGET_H: u32 = 420;
 const MAX_ASPECT_SIDE: u32 = 1280;
 const MAX_GIF_FRAMES: usize = 300;
 
-enum FrameSource {
-    Pending(ColorImage),
-    Texture(TextureHandle),
-}
-
 struct GifFrame {
     delay: Duration,
-    source: FrameSource,
+    image: Arc<ColorImage>,
+    texture: Option<TextureHandle>,
 }
 
 enum LoadedPayload {
-    Static(ColorImage),
-    Animated(Vec<(ColorImage, Duration)>),
+    Static(Arc<ColorImage>),
+    Animated(Vec<(Arc<ColorImage>, Duration)>),
 }
 
 struct LoadMessage {
@@ -47,7 +44,10 @@ struct LoadMessage {
 enum ActiveBackground {
     None,
     Loading,
-    Static(TextureHandle),
+    Static {
+        image: Arc<ColorImage>,
+        texture: Option<TextureHandle>,
+    },
     Animated {
         frames: Vec<GifFrame>,
         index: usize,
@@ -56,6 +56,9 @@ enum ActiveBackground {
 }
 
 pub struct BackgroundManager {
+    id_prefix: &'static str,
+    static_target: (u32, u32),
+    gif_target: (u32, u32),
     generation: u64,
     active: ActiveBackground,
     loaded_path: Option<PathBuf>,
@@ -65,7 +68,16 @@ pub struct BackgroundManager {
 
 impl Default for BackgroundManager {
     fn default() -> Self {
+        Self::new("main", (1080, 900), (540, 620))
+    }
+}
+
+impl BackgroundManager {
+    pub fn new(id_prefix: &'static str, static_target: (u32, u32), gif_target: (u32, u32)) -> Self {
         Self {
+            id_prefix,
+            static_target,
+            gif_target,
             generation: 0,
             active: ActiveBackground::None,
             loaded_path: None,
@@ -73,9 +85,7 @@ impl Default for BackgroundManager {
             pending_rx: None,
         }
     }
-}
 
-impl BackgroundManager {
     pub fn clear(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.active = ActiveBackground::None;
@@ -95,11 +105,13 @@ impl BackgroundManager {
         let (tx, rx) = mpsc::channel();
         self.pending_rx = Some(rx);
 
+        let static_target = self.static_target;
+        let gif_target = self.gif_target;
         let repaint_ctx = ctx.clone();
         if let Err(err) = thread::Builder::new()
-            .name("mesclicker-bg-decode".to_owned())
+            .name(format!("mesclicker-bg-{}", self.id_prefix))
             .spawn(move || {
-                let result = decode_background(&path);
+                let result = decode_background(&path, static_target, gif_target);
                 let _ = tx.send(LoadMessage { generation, result });
                 repaint_ctx.request_repaint();
             })
@@ -134,9 +146,94 @@ impl BackgroundManager {
 
     pub fn frame_count(&self) -> usize {
         match &self.active {
-            ActiveBackground::Static(_) => 1,
+            ActiveBackground::Static { .. } => 1,
             ActiveBackground::Animated { frames, .. } => frames.len(),
             _ => 0,
+        }
+    }
+
+    /// Polls worker completion and advances animated GIF playback if needed,
+    /// returning `(current_image, generation_plus_frame_key, next_repaint_delay)`.
+    pub fn advance_and_get_image(
+        &mut self,
+        ctx: &egui::Context,
+    ) -> Option<(Arc<ColorImage>, u64, Option<Duration>)> {
+        self.poll_worker(ctx);
+
+        let now = Instant::now();
+        match &mut self.active {
+            ActiveBackground::None | ActiveBackground::Loading => None,
+            ActiveBackground::Static { image, .. } => {
+                Some((Arc::clone(image), self.generation << 16, None))
+            }
+            ActiveBackground::Animated {
+                frames,
+                index,
+                next_switch,
+            } => {
+                if frames.is_empty() {
+                    return None;
+                }
+                if now >= *next_switch {
+                    *index = (*index + 1) % frames.len();
+                    *next_switch = now + frames[*index].delay;
+                }
+                let delay = next_switch.saturating_duration_since(now);
+                let next_repaint = Some(delay.max(Duration::from_millis(16)));
+                let key = (self.generation << 16) | (*index as u64);
+                Some((Arc::clone(&frames[*index].image), key, next_repaint))
+            }
+        }
+    }
+
+    /// Returns a GPU texture handle for the current frame and optional next GIF repaint delay.
+    pub fn current_texture(
+        &mut self,
+        ctx: &egui::Context,
+    ) -> Option<(TextureId, Vec2, Option<Duration>)> {
+        self.poll_worker(ctx);
+
+        let now = Instant::now();
+        let prefix = self.id_prefix;
+        let gen_id = self.generation;
+
+        match &mut self.active {
+            ActiveBackground::None | ActiveBackground::Loading => None,
+            ActiveBackground::Static { image, texture } => {
+                let handle = texture.get_or_insert_with(|| {
+                    ctx.load_texture(
+                        format!("mesclicker-bg-{prefix}-static-{gen_id}"),
+                        image.as_ref().clone(),
+                        TextureOptions::LINEAR,
+                    )
+                });
+                Some((handle.id(), handle.size_vec2(), None))
+            }
+            ActiveBackground::Animated {
+                frames,
+                index,
+                next_switch,
+            } => {
+                if frames.is_empty() {
+                    return None;
+                }
+                if now >= *next_switch {
+                    *index = (*index + 1) % frames.len();
+                    *next_switch = now + frames[*index].delay;
+                }
+                let delay = next_switch.saturating_duration_since(now);
+                let next_repaint = Some(delay.max(Duration::from_millis(16)));
+                let current_index = *index;
+                let slot = &mut frames[current_index];
+                let handle = slot.texture.get_or_insert_with(|| {
+                    ctx.load_texture(
+                        format!("mesclicker-bg-{prefix}-gif-{gen_id}-{current_index}"),
+                        slot.image.as_ref().clone(),
+                        TextureOptions::LINEAR,
+                    )
+                });
+                Some((handle.id(), handle.size_vec2(), next_repaint))
+            }
         }
     }
 
@@ -150,75 +247,51 @@ impl BackgroundManager {
         rect: Rect,
         dimming: f32,
     ) {
-        self.poll_worker(ctx);
+        self.paint_rounded(ctx, painter, rect, CornerRadius::ZERO, dimming, 1.0);
+    }
 
-        let now = Instant::now();
-        let mut next_repaint: Option<Duration> = None;
-
-        let texture_id_and_size = match &mut self.active {
-            ActiveBackground::None | ActiveBackground::Loading => None,
-            ActiveBackground::Static(handle) => Some((handle.id(), handle.size_vec2())),
-            ActiveBackground::Animated {
-                frames,
-                index,
-                next_switch,
-            } => {
-                if frames.is_empty() {
-                    None
-                } else {
-                    if now >= *next_switch {
-                        *index = (*index + 1) % frames.len();
-                        *next_switch = now + frames[*index].delay;
-                    }
-
-                    let delay = next_switch.saturating_duration_since(now);
-                    next_repaint = Some(delay.max(Duration::from_millis(16)));
-
-                    let current_index = *index;
-                    let slot = &mut frames[current_index];
-                    let handle = match &mut slot.source {
-                        FrameSource::Texture(handle) => handle,
-                        FrameSource::Pending(_) => {
-                            let placeholder = ColorImage::example();
-                            let FrameSource::Pending(image) =
-                                std::mem::replace(&mut slot.source, FrameSource::Pending(placeholder))
-                            else {
-                                unreachable!();
-                            };
-                            let tex = ctx.load_texture(
-                                format!("mesclicker-bg-gif-{}-{}", self.generation, current_index),
-                                image,
-                                TextureOptions::LINEAR,
-                            );
-                            slot.source = FrameSource::Texture(tex);
-                            match &mut slot.source {
-                                FrameSource::Texture(handle) => handle,
-                                FrameSource::Pending(_) => unreachable!(),
-                            }
-                        }
-                    };
-
-                    Some((handle.id(), handle.size_vec2()))
-                }
-            }
+    /// Paints the current background image/GIF cover-fitted inside `rect` with
+    /// rounded corners, opacity tint, and a dimming scrim.
+    pub fn paint_rounded(
+        &mut self,
+        ctx: &egui::Context,
+        painter: &egui::Painter,
+        rect: Rect,
+        rounding: CornerRadius,
+        dimming: f32,
+        opacity: f32,
+    ) -> bool {
+        let Some((texture_id, size, next_repaint)) = self.current_texture(ctx) else {
+            return false;
         };
 
-        if let Some((texture_id, size)) = texture_id_and_size {
+        let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+        if alpha > 0 {
             let uv = cover_uv(size, rect.size());
-            painter.image(texture_id, rect, uv, Color32::WHITE);
+            let tint = Color32::from_white_alpha(alpha);
+            if rounding == CornerRadius::ZERO {
+                painter.image(texture_id, rect, uv, tint);
+            } else {
+                painter.add(Shape::Rect(
+                    RectShape::filled(rect, rounding, tint).with_texture(texture_id, uv),
+                ));
+            }
 
-            let scrim_alpha = (dimming.clamp(0.0, 0.95) * 255.0).round() as u8;
+            let scrim_alpha =
+                (dimming.clamp(0.0, 0.95) * opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
             if scrim_alpha > 0 {
-                painter.rect_filled(rect, 0.0, Color32::from_black_alpha(scrim_alpha));
+                painter.rect_filled(rect, rounding, Color32::from_black_alpha(scrim_alpha));
             }
         }
 
         if let Some(delay) = next_repaint {
             ctx.request_repaint_after(delay);
         }
+
+        true
     }
 
-    fn poll_worker(&mut self, ctx: &egui::Context) {
+    fn poll_worker(&mut self, _ctx: &egui::Context) {
         let Some(rx) = &self.pending_rx else {
             return;
         };
@@ -234,12 +307,10 @@ impl BackgroundManager {
 
         match msg.result {
             Ok(LoadedPayload::Static(image)) => {
-                let handle = ctx.load_texture(
-                    format!("mesclicker-bg-static-{}", self.generation),
+                self.active = ActiveBackground::Static {
                     image,
-                    TextureOptions::LINEAR,
-                );
-                self.active = ActiveBackground::Static(handle);
+                    texture: None,
+                };
                 self.last_error = None;
             }
             Ok(LoadedPayload::Animated(raw_frames)) => {
@@ -254,7 +325,8 @@ impl BackgroundManager {
                     .into_iter()
                     .map(|(image, delay)| GifFrame {
                         delay,
-                        source: FrameSource::Pending(image),
+                        image,
+                        texture: None,
                     })
                     .collect();
 
@@ -273,7 +345,11 @@ impl BackgroundManager {
     }
 }
 
-fn decode_background(path: &Path) -> Result<LoadedPayload, String> {
+fn decode_background(
+    path: &Path,
+    static_target: (u32, u32),
+    gif_target: (u32, u32),
+) -> Result<LoadedPayload, String> {
     let reader = ImageReader::open(path)
         .map_err(|err| format!("Failed to open file: {err}"))?
         .with_guessed_format()
@@ -288,8 +364,8 @@ fn decode_background(path: &Path) -> Result<LoadedPayload, String> {
         for frame_res in decoder.into_frames().take(MAX_GIF_FRAMES) {
             let frame = frame_res.map_err(|err| format!("Failed to read GIF frame: {err}"))?;
             let delay = frame_delay(frame.delay());
-            let rgba = downscale_cover(frame.into_buffer(), GIF_TARGET_W, GIF_TARGET_H);
-            let color_image = rgba_to_color_image(rgba);
+            let rgba = downscale_cover(frame.into_buffer(), gif_target.0, gif_target.1);
+            let color_image = Arc::new(rgba_to_color_image(rgba));
             decoded.push((color_image, delay));
         }
 
@@ -308,8 +384,8 @@ fn decode_background(path: &Path) -> Result<LoadedPayload, String> {
     let dyn_img = reader
         .decode()
         .map_err(|err| format!("Failed to decode image: {err}"))?;
-    let rgba = downscale_cover(dyn_img.to_rgba8(), STATIC_TARGET_W, STATIC_TARGET_H);
-    Ok(LoadedPayload::Static(rgba_to_color_image(rgba)))
+    let rgba = downscale_cover(dyn_img.to_rgba8(), static_target.0, static_target.1);
+    Ok(LoadedPayload::Static(Arc::new(rgba_to_color_image(rgba))))
 }
 
 fn frame_delay(delay: Delay) -> Duration {
@@ -351,7 +427,7 @@ fn rgba_to_color_image(image: RgbaImage) -> ColorImage {
     ColorImage::from_rgba_unmultiplied(size, image.as_raw())
 }
 
-fn cover_uv(tex_size: egui::Vec2, target_size: egui::Vec2) -> Rect {
+pub fn cover_uv(tex_size: Vec2, target_size: Vec2) -> Rect {
     if tex_size.x <= 0.0 || tex_size.y <= 0.0 || target_size.x <= 0.0 || target_size.y <= 0.0 {
         return Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
     }
